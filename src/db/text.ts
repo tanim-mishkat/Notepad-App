@@ -1,5 +1,23 @@
-/** Decodes a text file: UTF-16 by its BOM, else UTF-8, else Windows-1252. */
-export function decodeText(buffer: ArrayBuffer): string {
+/** What the server can store of a text: Postgres refuses NUL and unpaired surrogates. */
+export const storable = (text: string) =>
+  text.replaceAll('\0', '').replace(/\p{Surrogate}/gu, '\ufffd');
+
+/** Byte order of UTF-16 text without a BOM: Latin letters have a zero for their high byte. */
+function guessUtf16(bytes: Uint8Array): string | undefined {
+  const zeros = [0, 0];
+  bytes.forEach((byte, i) => {
+    if (byte === 0) zeros[i % 2]++;
+  });
+  const pairs = bytes.length / 2;
+  const [high, low] = zeros.map((count) => count / pairs);
+  if (low > 0.4 && high < 0.05) return 'utf-16le';
+  if (high > 0.4 && low < 0.05) return 'utf-16be';
+}
+
+/** Decodes a text file: UTF-16 by its BOM or its pattern, else UTF-8, else Windows-1252. */
+export const decodeText = (buffer: ArrayBuffer): string => decode(buffer).replaceAll('\0', '');
+
+function decode(buffer: ArrayBuffer): string {
   let bytes = new Uint8Array(buffer);
   const startsWith = (...bom: number[]) => bom.every((byte, i) => bytes[i] === byte);
 
@@ -7,6 +25,8 @@ export function decodeText(buffer: ArrayBuffer): string {
   if (startsWith(0xff, 0xfe)) return new TextDecoder('utf-16le').decode(bytes);
   if (startsWith(0xfe, 0xff)) return new TextDecoder('utf-16be').decode(bytes);
   if (startsWith(0xef, 0xbb, 0xbf)) bytes = bytes.subarray(3);
+  const utf16 = guessUtf16(bytes);
+  if (utf16) return new TextDecoder(utf16).decode(bytes);
 
   try {
     return new TextDecoder('utf-8', { fatal: true }).decode(bytes);

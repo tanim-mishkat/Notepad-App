@@ -42,21 +42,24 @@ export async function saveFile(blob: Blob, filename: string): Promise<boolean> {
   return true;
 }
 
-/** Resolves false if the user cancelled. */
-export async function shareFile(blob: Blob, filename: string): Promise<boolean> {
-  const name = safeFileName(filename);
-  if (isNative) return shareNative(blob, name);
+type ShareResult = 'shared' | 'saved' | false;
 
+/** Saves instead when the browser cannot share the file. Resolves false if the user cancelled. */
+export async function shareFile(blob: Blob, filename: string): Promise<ShareResult> {
+  const name = safeFileName(filename);
+  if (isNative) return (await shareNative(blob, name)) && 'shared';
+
+  const saveInstead = async (): Promise<ShareResult> => (await saveFile(blob, name)) && 'saved';
   const data = { files: [new File([blob], name, { type: blob.type })] };
-  if (!navigator.canShare?.(data)) return saveFile(blob, name);
+  if (!navigator.canShare?.(data)) return saveInstead();
   try {
     await navigator.share(data);
   } catch (error) {
     if (errorName(error) === 'AbortError') return false;
-    if (errorName(error) === 'NotAllowedError') return saveFile(blob, name);
+    if (errorName(error) === 'NotAllowedError') return saveInstead();
     throw error;
   }
-  return true;
+  return 'shared';
 }
 
 function download(blob: Blob, name: string): boolean {

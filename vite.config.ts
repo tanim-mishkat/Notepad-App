@@ -9,7 +9,10 @@ export default defineConfig({
     react(),
     tailwindcss(),
     VitePWA({
-      registerType: 'autoUpdate',
+      // A new version waits for the next launch, so nothing reloads mid-task.
+      registerType: 'prompt',
+      // Registered from main.tsx, so native builds can skip it.
+      injectRegister: false,
       manifest: {
         name: 'Notepad',
         short_name: 'Notepad',

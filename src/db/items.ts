@@ -1,4 +1,5 @@
-import { db, withParentKey, type ItemRow } from './db';
+import { db, withParentKey, type ItemRow, type SyncedItem } from './db';
+import { clearDrafts } from './draftStore';
 import { baseName, extOf, kindFromFile } from './kinds';
 import { decodeText } from './text';
 import type { Item, ItemPatch, Kind, NewItem, SortKey } from './types';
@@ -6,7 +7,11 @@ import type { Item, ItemPatch, Kind, NewItem, SortKey } from './types';
 const exists = (item: Item) => item.deletedAt == null;
 const isLive = (item: Item) => exists(item) && item.trashedAt == null;
 const textSize = (text: string) => new TextEncoder().encode(text).length;
-const touched = () => ({ editedAt: Date.now(), dirty: 1 as const });
+/** `editedAt` also tells versions of an item apart, so every edit must raise it. */
+const touched = ({ editedAt }: Item) => ({
+  editedAt: Math.max(Date.now(), editedAt + 1),
+  dirty: 1 as const,
+});
 
 const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
 const byName = (a: Item, b: Item) => collator.compare(a.name, b.name);
@@ -129,7 +134,7 @@ export async function getItem(id: string): Promise<Item | undefined> {
 export function updateItem(id: string, patch: ItemPatch): Promise<void> {
   return db.transaction('rw', db.items, async () => {
     const item = await requireItem(id);
-    const changes: Partial<Item> = touched();
+    const changes: Partial<Item> = touched(item);
 
     if (patch.pinned !== undefined) changes.pinned = patch.pinned;
     if (patch.content !== undefined && item.kind === 'note') {
@@ -149,6 +154,43 @@ export function updateItem(id: string, patch: ItemPatch): Promise<void> {
   });
 }
 
+/** A new note in `parentId`, or at the root when that folder is not live. */
+export function keepNote(name: string, parentId: string | null, content: string): Promise<Item> {
+  return db.transaction('rw', db.items, db.blobs, async () => {
+    const parent = parentId === null ? undefined : await db.items.get(parentId);
+    const live = parent && parent.kind === 'folder' && isLive(parent);
+    return insertItem({ kind: 'note', name, parentId: live ? parentId : null, content });
+  });
+}
+
+export async function hasNoteWithContent(content: string): Promise<boolean> {
+  const match = (item: Item) => item.kind === 'note' && exists(item) && item.content === content;
+  return (await db.items.filter(match).count()) > 0;
+}
+
+/**
+ * Saves note text that was typed against `base`. If the stored text is something
+ * else (another tab, or sync), that version is first kept as a "(conflict)" note,
+ * in the same transaction, so neither version can be lost.
+ */
+export function saveNoteContent(
+  id: string,
+  content: string,
+  base: string,
+): Promise<{ conflict: boolean }> {
+  return db.transaction('rw', db.items, db.blobs, async () => {
+    const item = await requireItem(id);
+    if (item.kind !== 'note') throw new Error('Invalid item');
+    const theirs = item.content ?? '';
+    const conflict = theirs !== base && theirs !== content && theirs.trim() !== '';
+    if (conflict) await keepNote(`${item.name} (conflict)`, item.parentId, theirs);
+    if (theirs !== content) {
+      await db.items.update(id, { ...touched(item), content, size: textSize(content) });
+    }
+    return { conflict };
+  });
+}
+
 export function moveItems(ids: string[], parentId: string | null): Promise<void> {
   return db.transaction('rw', db.items, async () => {
     await assertCanMove(ids, parentId);
@@ -157,7 +199,7 @@ export function moveItems(ids: string[], parentId: string | null): Promise<void>
       const item = await getItem(id);
       if (!item || item.parentId === parentId) continue;
       const name = claimName(taken, item.name, item.kind);
-      await db.items.update(id, withParentKey({ ...touched(), parentId, name }));
+      await db.items.update(id, withParentKey({ ...touched(item), parentId, name }));
     }
   });
 }
@@ -178,10 +220,14 @@ export function duplicateItem(id: string): Promise<Item> {
     );
     const newIds = new Map(tree.map((item) => [item.id, crypto.randomUUID()]));
     const rows = await db.blobs.bulkGet(tree.map((item) => item.id));
+    // Bytes still in the cloud, or on the device that added a file too big to upload.
+    const isAbsent = (item: ItemRow, i: number) =>
+      !rows[i] && (item.needsBlob === 1 || (item.content === null && item.size > 0));
+    if ((tree as ItemRow[]).some(isAbsent)) throw new Error('File not downloaded yet');
     const now = Date.now();
     const copies = tree.map((item, i) => {
       const isRoot = item.id === id;
-      return withParentKey<Item>({
+      return withParentKey<SyncedItem>({
         ...item,
         id: newIds.get(item.id)!,
         parentId: isRoot ? parentId : newIds.get(item.parentId!)!,
@@ -191,6 +237,11 @@ export function duplicateItem(id: string): Promise<Item> {
         trashedAt: null,
         dirty: 1,
         blobDirty: rows[i] ? 1 : 0,
+        rev: null,
+        blobPath: null,
+        needsBlob: 0,
+        contentBase: null,
+        sent: null,
       });
     });
     await db.items.bulkAdd(copies);
@@ -205,11 +256,11 @@ export function trashItems(ids: string[]): Promise<void> {
   return db.transaction('rw', db.items, async () => {
     // Anything trashed earlier keeps its own timestamp, and stays trashed on restore.
     const found = (await withDescendants(ids, isLive)).map((item) => item.id);
-    const changes = touched();
+    const trashedAt = Date.now();
     await db.items
       .where('id')
       .anyOf(found)
-      .modify({ ...changes, trashedAt: changes.editedAt });
+      .modify((item) => void Object.assign(item, touched(item), { trashedAt }));
   });
 }
 
@@ -235,7 +286,7 @@ export function restoreItems(ids: string[]): Promise<void> {
       const name = claimName(taken, item.name, item.kind);
       await db.items.update(
         item.id,
-        withParentKey({ ...touched(), trashedAt: null, parentId, name }),
+        withParentKey({ ...touched(item), trashedAt: null, parentId, name }),
       );
     }
   });
@@ -243,13 +294,19 @@ export function restoreItems(ids: string[]): Promise<void> {
 
 export function deleteItemsForever(ids: string[]): Promise<void> {
   return db.transaction('rw', db.items, db.blobs, async () => {
-    const found = (await withDescendants(ids)).map((item) => item.id);
-    const changes = touched();
+    // A live item in a trashed folder came in through sync, which will move it out.
+    const goes = (item: Item, parent?: Item) =>
+      exists(item) && (item.trashedAt != null || parent?.trashedAt == null);
+    const found = (await withDescendants(ids, goes)).map((item) => item.id);
+    const gone = { deletedAt: Date.now(), content: null, blobDirty: 0, needsBlob: 0 } as const;
     await db.items
       .where('id')
       .anyOf(found)
-      .modify({ ...changes, deletedAt: changes.editedAt, content: null, blobDirty: 0 });
+      // `blobPath` stays: sync needs it to remove the cloud copy.
+      .modify((item) => void Object.assign(item, touched(item), gone));
     await db.blobs.bulkDelete(found);
+    // The user chose to destroy these; unsaved text for them goes too.
+    clearDrafts(found);
   });
 }
 
@@ -257,6 +314,15 @@ export function emptyTrash(): Promise<void> {
   // One transaction, so a restore cannot slip in between the read and the delete.
   return db.transaction('rw', db.items, db.blobs, async () => {
     await deleteItemsForever(await db.items.where('trashedAt').above(0).primaryKeys());
+  });
+}
+
+/** Only ids still in the trash, so one restored meanwhile is kept. */
+export function deleteTrashedForever(ids: string[]): Promise<void> {
+  return db.transaction('rw', db.items, db.blobs, async () => {
+    const trashed = await db.items.where('trashedAt').above(0).primaryKeys();
+    const wanted = new Set(ids);
+    await deleteItemsForever(trashed.filter((id) => wanted.has(id)));
   });
 }
 
@@ -269,7 +335,7 @@ export function putBlob(id: string, blob: Blob, mime?: string): Promise<void> {
     const item = await requireItem(id);
     await db.blobs.put({ id, blob });
     await db.items.update(id, {
-      ...touched(),
+      ...touched(item),
       size: blob.size,
       mime: mime ?? (blob.type || item.mime),
       blobDirty: 1,
@@ -359,19 +425,29 @@ export async function getPath(id: string | null): Promise<Item[]> {
   return path;
 }
 
-export async function importFiles(files: File[], parentId: string | null = null): Promise<Item[]> {
+/** One bad file does not stop the rest; it is returned in `failed` with its error. */
+export async function importFiles(
+  files: File[],
+  parentId: string | null = null,
+): Promise<{ created: Item[]; failed: { name: string; error: unknown }[] }> {
+  await assertCanMove([], parentId);
   const created: Item[] = [];
+  const failed: { name: string; error: unknown }[] = [];
   const taken = await takenNames(parentId);
   for (const file of files) {
-    const kind = kindFromFile(file.name, file.type);
-    // Text recognised only by MIME keeps its full name.
-    const name =
-      kind === 'note' && kindFromFile(file.name) === 'note' ? baseName(file.name) : file.name;
-    const input: NewItem =
-      kind === 'note'
-        ? { kind, name, parentId, content: decodeText(await file.arrayBuffer()) }
-        : { kind, name, parentId, blob: file };
-    created.push(await insertItem(input, taken));
+    try {
+      const kind = kindFromFile(file.name, file.type);
+      // Text recognised only by MIME keeps its full name.
+      const name =
+        kind === 'note' && kindFromFile(file.name) === 'note' ? baseName(file.name) : file.name;
+      const input: NewItem =
+        kind === 'note'
+          ? { kind, name, parentId, content: decodeText(await file.arrayBuffer()) }
+          : { kind, name, parentId, blob: file };
+      created.push(await insertItem(input, taken));
+    } catch (error) {
+      failed.push({ name: file.name, error });
+    }
   }
-  return created;
+  return { created, failed };
 }

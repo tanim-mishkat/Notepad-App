@@ -7,6 +7,7 @@ import {
   createItem,
   db,
   deleteItemsForever,
+  deleteTrashedForever,
   duplicateItem,
   emptyTrash,
   getBlob,
@@ -353,6 +354,21 @@ describe('trash', () => {
   });
 });
 
+describe('deleteTrashedForever', () => {
+  it('deletes only the ids that are still in the trash', async () => {
+    const gone = await pdf('gone.pdf');
+    const restored = await pdf('restored.pdf');
+    const live = await note('live');
+    await trashItems([gone.id, restored.id]);
+    await restoreItems([restored.id]);
+    await deleteTrashedForever([gone.id, restored.id, live.id]);
+    expect(await getItem(gone.id)).toBeUndefined();
+    expect(await getBlob(gone.id)).toBeUndefined();
+    expect(names(await listChildren(null))).toEqual(['live', 'restored.pdf']);
+    expect(await text(restored.id)).toBe('data');
+  });
+});
+
 describe('duplicateItem', () => {
   it('copies a file with its blob', async () => {
     const item = await pdf('a.pdf', null, 'bytes');
@@ -509,7 +525,9 @@ describe('queries', () => {
 describe('importFiles', () => {
   it('imports text as notes and the rest as blobs', async () => {
     const dir = await folder('dir');
-    const [md, image, log] = await importFiles(
+    const {
+      created: [md, image, log],
+    } = await importFiles(
       [
         new File(['# Hi'], 'todo.md'),
         new File(['png'], 'cat.PNG', { type: 'image/png' }),
@@ -526,15 +544,28 @@ describe('importFiles', () => {
   });
 
   it('decodes non-UTF-8 text', async () => {
-    const [item] = await importFiles([
-      new File([new Uint8Array([0x63, 0x61, 0x66, 0xe9])], 'a.txt'),
-    ]);
+    const {
+      created: [item],
+    } = await importFiles([new File([new Uint8Array([0x63, 0x61, 0x66, 0xe9])], 'a.txt')]);
     expect(item).toMatchObject({ content: 'café', size: 5 });
   });
 
   it('keeps names unique within one batch', async () => {
     await pdf('a.pdf');
     const file = () => new File(['x'], 'a.pdf');
-    expect(names(await importFiles([file(), file()]))).toEqual(['a 2.pdf', 'a 3.pdf']);
+    expect(names((await importFiles([file(), file()])).created)).toEqual(['a 2.pdf', 'a 3.pdf']);
+  });
+
+  it('keeps going past a file that cannot be read', async () => {
+    const unreadable = new File(['x'], 'broken.md');
+    vi.spyOn(unreadable, 'arrayBuffer').mockRejectedValue(new Error('unreadable'));
+    const { created, failed } = await importFiles([
+      new File(['1'], 'first.md'),
+      unreadable,
+      new File(['2'], 'last.md'),
+    ]);
+    expect(names(created)).toEqual(['first', 'last']);
+    expect(failed).toEqual([{ name: 'broken.md', error: new Error('unreadable') }]);
+    expect(await db.items.count()).toBe(2);
   });
 });

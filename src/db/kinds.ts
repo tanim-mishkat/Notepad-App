@@ -58,6 +58,14 @@ export const extOf = (name: string): string => EXTENSION.exec(name)?.[2].toLower
 
 export const baseName = (name: string): string => EXTENSION.exec(name)?.[1] ?? name;
 
+/** File picker filter for a kind: its extensions and MIME types. */
+export const acceptFor = (kind: Kind): string =>
+  [
+    ...(EXTENSIONS[kind] ?? []).map((ext) => `.${ext}`),
+    // Any image is one, listed or not, as in `kindFromFile`.
+    ...(kind === 'image' ? ['image/*'] : (MIME_TYPES[kind] ?? [])),
+  ].join(',');
+
 export function kindFromFile(name: string, mime?: string | null): Kind {
   const type = mime?.toLowerCase() ?? '';
   return (
