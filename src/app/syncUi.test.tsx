@@ -1,9 +1,10 @@
 import 'fake-indexeddb/auto';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { createItem, db } from '../db';
+import { createItem, db, draftKey, getItem, MAX_UPLOAD_BYTES, writeDraft } from '../db';
 import { OTHER_ACCOUNT, useSyncStatus } from '../sync/status';
-import { exportItem } from '../files/actions';
+import { duplicate, exportItem } from '../files/actions';
+import FileRow from '../files/FileRow';
 import Toaster from '../ui/Toaster';
 import Home from './Home';
 import Settings from './Settings';
@@ -53,6 +54,7 @@ beforeEach(async () => {
     notice: null,
   });
   vi.clearAllMocks();
+  localStorage.clear();
   await db.delete();
   await db.open();
 });
@@ -126,12 +128,34 @@ it('keeps the sheet open and explains a wrong code', async () => {
   expect(signInSheet().open).toBe(true);
 });
 
-it('allows a resend after 30 seconds', async () => {
+it('counts down 60 seconds before allowing a resend', async () => {
   vi.useFakeTimers({ shouldAdvanceTime: true });
   await sendCode();
-  expect(button('Resend code').disabled).toBe(true);
-  await act(() => vi.advanceTimersByTimeAsync(30_000));
+  expect(button('Resend in 60 s').disabled).toBe(true);
+  await act(() => vi.advanceTimersByTimeAsync(18_000));
+  expect(button('Resend in 42 s').disabled).toBe(true);
+  await act(() => vi.advanceTimersByTimeAsync(42_000));
   expect(button('Resend code').disabled).toBe(false);
+});
+
+it('locks the email while sending and keeps the address the code went to', async () => {
+  let sent = () => {};
+  sync.signInWithEmail.mockReturnValueOnce(new Promise<void>((resolve) => (sent = resolve)));
+  render(<Settings />);
+  fireEvent.click(button('Sign in'));
+  const email = screen.getByLabelText<HTMLInputElement>('Email');
+  fireEvent.change(email, { target: { value: 'me@example.com' } });
+  fireEvent.click(button('Send code'));
+  expect(email.readOnly).toBe(true);
+
+  // Forced past `readOnly`, to check that the address was captured.
+  fireEvent.change(email, { target: { value: 'other@example.com' } });
+  await act(async () => sent());
+  expect(await screen.findByText('Sent to me@example.com.')).toBeDefined();
+  fireEvent.change(screen.getByLabelText('Code'), { target: { value: '123456' } });
+  await waitFor(() =>
+    expect(sync.verifyEmailCode).toHaveBeenCalledExactlyOnceWith('me@example.com', '123456'),
+  );
 });
 
 it('offers Google on the web only', () => {
@@ -171,6 +195,18 @@ it('counts what would be lost before erasing on sign out', async () => {
   await waitFor(() => expect(sync.signOut).toHaveBeenCalledWith({ erase: true }));
 });
 
+it('counts unsaved drafts in the erase warning', async () => {
+  await createItem({ kind: 'note', name: 'one', parentId: null, content: 'one' });
+  writeDraft(draftKey('other', 'editor'), 'unsaved', [], crypto.randomUUID());
+  useSyncStatus.setState(signedIn);
+  render(<Settings />);
+  fireEvent.click(button('Sign out'));
+  fireEvent.click(button('Sign out and erase this device'));
+  expect(
+    await screen.findByText('2 items are only on this device and will be deleted.'),
+  ).toBeDefined();
+});
+
 it('claims nothing about sync until the session has been read', () => {
   useSyncStatus.setState({ state: 'starting' });
   render(
@@ -206,7 +242,7 @@ it('starts sync at launch, announces a return from Google, and retries at once',
 
 it.each([
   ['offline', 'Not on this device yet. Connect to download.'],
-  ['signed-out', 'Not on this device yet. Connect to download.'],
+  ['signed-out', 'Not on this device yet. Sign in to download.'],
   ['not-found', 'This file is no longer in the cloud.'],
 ])('explains why a file cannot be shown: %s', async (reason, message) => {
   const item = await createItem({ kind: 'pdf', name: 'f.pdf', blob: new Blob(['x']) });
@@ -230,4 +266,37 @@ it.each(['share', 'save'] as const)('explains why it cannot %s a file', async (m
   sync.fetchBlobNow.mockRejectedValueOnce(new Error('offline'));
   await act(() => exportItem(id, mode));
   expect(screen.getByText('Not on this device yet. Connect to download.')).toBeDefined();
+});
+
+it('marks a file too large to back up', async () => {
+  const item = await createItem({ kind: 'pdf', name: 'f.pdf', blob: new Blob(['x']) });
+  useSyncStatus.setState(signedIn);
+  render(<FileRow item={{ ...item, size: MAX_UPLOAD_BYTES + 1 }} />);
+  expect(screen.getByRole('img', { name: 'Not backed up: too large' })).toBeDefined();
+});
+
+it('does not try to download a file that was too large to back up', async () => {
+  const message = 'This file is on the device that added it. It is too large to back up.';
+  const { id } = await createItem({ kind: 'pdf', name: 'f.pdf', blob: new Blob(['x']) });
+  await db.items.update(id, { size: MAX_UPLOAD_BYTES + 1 });
+  await db.blobs.clear();
+  const viewer = render(<WithBlob item={(await getItem(id))!}>{() => 'shown'}</WithBlob>);
+  expect(await screen.findByText(message)).toBeDefined();
+  expect(screen.queryByRole('button', { name: 'Try again' })).toBeNull();
+  viewer.unmount();
+
+  render(<Toaster />);
+  for (const mode of ['share', 'save'] as const) {
+    await act(() => exportItem(id, mode));
+    expect(screen.getByText(message)).toBeDefined();
+  }
+  expect(sync.fetchBlobNow).not.toHaveBeenCalled();
+});
+
+it('says how to duplicate a file that is not downloaded', async () => {
+  const { id } = await createItem({ kind: 'pdf', name: 'f.pdf', blob: new Blob(['x']) });
+  await db.blobs.clear();
+  render(<Toaster />);
+  await act(() => duplicate(id));
+  expect(screen.getByText('Open this file once to download it, then try again.')).toBeDefined();
 });

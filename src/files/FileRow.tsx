@@ -18,6 +18,8 @@ interface Props {
   onLongPress?: () => void;
 }
 
+const NOT_BACKED_UP = 'Not backed up: too large';
+
 function meta(item: Item): string {
   const time = formatRelativeTime(item.trashedAt ?? item.editedAt);
   return item.kind === 'folder' ? time : `${time} · ${formatBytes(item.size)}`;
@@ -56,9 +58,11 @@ export default function FileRow({ item, selected, onToggle, onLongPress }: Props
             <CloudOff
               size={12}
               role="img"
-              aria-label="Only on this device"
+              aria-label={NOT_BACKED_UP}
               className="ml-1.5 inline align-[-1px]"
-            />
+            >
+              <title>{NOT_BACKED_UP}</title>
+            </CloudOff>
           )}
         </>
       }

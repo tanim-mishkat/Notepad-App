@@ -16,7 +16,7 @@ import { formatRelativeTime } from './format';
 import SettingsRow from './SettingsRow';
 import SignInSheet from './SignInSheet';
 import SignOutSheet, { type SignOutStart } from './SignOutSheet';
-import { loadSync, syncNow, useSignedIn } from './syncControl';
+import { loadSync, syncNow, useSignedIn, useSyncLoad } from './syncControl';
 
 const PROBLEMS: Record<string, string> = {
   [OTHER_ACCOUNT]: "This device holds another account's files.",
@@ -36,6 +36,7 @@ function statusLine({ state, pending, lastSyncedAt }: SyncStatus): string {
 export default function SyncSection() {
   const status = useSyncStatus();
   const signedIn = useSignedIn();
+  const loadFailed = useSyncLoad((load) => load.failed);
   const once = useSingleFlight();
   // `id` gives each opening a fresh form.
   const [signIn, setSignIn] = useState({ open: false, id: 0 });
@@ -67,7 +68,14 @@ export default function SyncSection() {
         Sync
       </h2>
       <ul className="border-t border-line">
-        {status.state === 'starting' ? (
+        {loadFailed ? (
+          <li className="flex min-h-16 items-center justify-between gap-4 border-b border-line px-4 py-3">
+            Sync could not start.
+            <Button variant="secondary" onClick={retry}>
+              Try again
+            </Button>
+          </li>
+        ) : status.state === 'starting' ? (
           <li className="flex min-h-14 items-center border-b border-line px-4 text-text-3">
             Checking sign-in…
           </li>

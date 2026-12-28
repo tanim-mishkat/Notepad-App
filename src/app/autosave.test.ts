@@ -1,12 +1,20 @@
-import { act, renderHook } from '@testing-library/react';
+import { act, cleanup, renderHook } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { resolveAllDrafts, resolveDraft } from '../db';
+import {
+  draftFits,
+  draftKey,
+  keepRecovered,
+  listDrafts,
+  resetDrafts,
+  resolveAllDrafts,
+  writeDraft,
+} from '../db';
 import { Autosaver, flushOpenEditor, useTextAutosave } from './autosave';
 
 // Draft resolution has its own tests against the real database.
 vi.mock('../db', async (original) => ({
   ...(await original<typeof import('../db')>()),
-  resolveDraft: vi.fn(async () => {}),
+  keepRecovered: vi.fn(async () => {}),
   resolveAllDrafts: vi.fn(async () => 0),
 }));
 
@@ -15,7 +23,11 @@ beforeEach(() => {
   vi.clearAllMocks();
   localStorage.clear();
 });
-afterEach(() => vi.useRealTimers());
+afterEach(() => {
+  // Editors left mounted would keep retrying into the next test.
+  cleanup();
+  vi.useRealTimers();
+});
 
 /** A save whose completion the test controls. */
 function manualSave() {
@@ -130,17 +142,26 @@ type Save = (text: string, base: string) => Promise<void>;
 describe('useTextAutosave', () => {
   const setup = (stored: string, save = vi.fn<Save>(async () => {})) => {
     const onError = vi.fn();
+    const onRescued = vi.fn();
     const hook = renderHook(
-      ({ stored }: { stored: string }) => useTextAutosave({ id: 'n1', stored, save, onError }),
+      ({ stored }: { stored: string }) =>
+        useTextAutosave({ id: 'n1', stored, save, onError, onRescued }),
       { initialProps: { stored } },
     );
-    return { ...hook, save, onError };
+    return { ...hook, save, onError, onRescued };
   };
   const failing = () =>
     vi.fn<Save>(async () => {
       throw new Error('disk full');
     });
-  const draft = () => JSON.parse(localStorage.getItem('draft:n1') ?? 'null') as { text: string };
+  const gone = () =>
+    vi.fn<Save>(async () => {
+      throw new Error('Item not found');
+    });
+  const drafts = () => listDrafts('n1').map((ref) => ref.draft.text);
+  /** A draft left by another editor: a closed tab, or one still open elsewhere. */
+  const leftover = (text: string, base: string) =>
+    writeDraft(draftKey('n1', 'other'), text, [base], 'copy-other');
 
   it('saves typed text against the stored text', async () => {
     const { result, save } = setup('');
@@ -180,12 +201,12 @@ describe('useTextAutosave', () => {
     expect(save).toHaveBeenLastCalledWith('ab', 'a');
   });
 
-  it('keeps a draft when saving fails and restores it on the next open', async () => {
+  it('keeps a draft when saving fails and carries on with it at the next open', async () => {
     const first = setup('', failing());
     act(() => first.result.current[1]('unsaved words'));
     await act(() => vi.advanceTimersByTimeAsync(400));
     expect(first.onError).toHaveBeenCalledTimes(1);
-    expect(draft().text).toBe('unsaved words');
+    expect(drafts()).toEqual(['unsaved words']);
     first.unmount();
     await act(() => vi.advanceTimersByTimeAsync(0));
 
@@ -193,7 +214,7 @@ describe('useTextAutosave', () => {
     expect(second.result.current[0]).toBe('unsaved words');
     await act(() => vi.advanceTimersByTimeAsync(400));
     expect(second.save).toHaveBeenCalledWith('unsaved words', '');
-    expect(localStorage.getItem('draft:n1')).toBeNull();
+    expect(drafts()).toEqual([]);
   });
 
   it('hands a failed last save to draft recovery when the editor closes', async () => {
@@ -202,20 +223,43 @@ describe('useTextAutosave', () => {
     unmount();
     await act(() => vi.advanceTimersByTimeAsync(0));
     expect(resolveAllDrafts).toHaveBeenCalled();
+    expect(drafts()).toEqual(['unsaved words']);
   });
 
-  it('shows the stored text, not a stale draft, when the note changed meanwhile', async () => {
-    const first = setup('base', failing());
-    act(() => first.result.current[1]('base mine'));
+  it('shows the stored text, not a stale draft, and leaves that draft to recovery', async () => {
+    leftover('base mine', 'base');
+    const { result, save } = setup('base theirs');
+    expect(result.current[0]).toBe('base theirs');
+    expect(resolveAllDrafts).toHaveBeenCalled();
+    await act(() => vi.advanceTimersByTimeAsync(5000));
+    expect(save).not.toHaveBeenCalled();
+  });
+
+  it('never clears or overwrites a draft it did not take up', async () => {
+    // Recovery could not file this one yet (storage full), so it is still waiting.
+    leftover('lost paragraph', 'base');
+    const saved = setup('theirs');
+    act(() => saved.result.current[1]('theirs!'));
     await act(() => vi.advanceTimersByTimeAsync(400));
-    first.unmount();
+    expect(saved.save).toHaveBeenCalledWith('theirs!', 'theirs');
+    expect(drafts()).toEqual(['lost paragraph']);
+    saved.unmount();
     await act(() => vi.advanceTimersByTimeAsync(0));
 
-    const second = setup('base theirs');
-    expect(second.result.current[0]).toBe('base theirs');
-    expect(resolveDraft).toHaveBeenCalledWith('n1');
-    await act(() => vi.advanceTimersByTimeAsync(5000));
-    expect(second.save).not.toHaveBeenCalled();
+    const failed = setup('theirs!', failing());
+    act(() => failed.result.current[1]('theirs!!'));
+    await act(() => vi.advanceTimersByTimeAsync(400));
+    expect(drafts().sort()).toEqual(['lost paragraph', 'theirs!!']);
+  });
+
+  it('leaves the draft of an editor in another tab alone', async () => {
+    const { result, save } = setup('one');
+    // The other tab closed before its write committed: only its draft has the text.
+    leftover('one from the other tab', 'one');
+    act(() => result.current[1]('one here'));
+    await act(() => vi.advanceTimersByTimeAsync(400));
+    expect(save).toHaveBeenCalledWith('one here', 'one');
+    expect(drafts()).toEqual(['one from the other tab']);
   });
 
   it('applies a draft whose in-flight write landed before the page died', async () => {
@@ -226,24 +270,69 @@ describe('useTextAutosave', () => {
     act(() => first.result.current[1]('t2'));
     act(() => window.dispatchEvent(new Event('pagehide')));
     expect(calls.map((call) => call.value)).toEqual(['t1']);
-    first.unmount();
+    const [left] = listDrafts('n1');
+    expect(left.draft.text).toBe('t2');
+    expect([draftFits(left.draft, 't0'), draftFits(left.draft, 't1')]).toEqual([true, true]);
 
+    // The page is gone: the same draft, with no editor alive that owns it.
+    localStorage.clear();
+    localStorage.setItem(draftKey('n1', 'dead'), left.raw);
     const second = setup('t1');
     expect(second.result.current[0]).toBe('t2');
   });
 
-  it('turns the text into a new note when the note was deleted elsewhere', async () => {
-    const gone = vi.fn<Save>(async () => {
-      throw new Error('Item not found');
-    });
-    const { result, onError } = setup('', gone);
+  it('keeps the text as a new note when the note was deleted elsewhere', async () => {
+    const save = gone();
+    const { result, onError, onRescued } = setup('', save);
     act(() => result.current[1]('late text'));
     await act(() => vi.advanceTimersByTimeAsync(400));
-    expect(draft().text).toBe('late text');
-    expect(resolveDraft).toHaveBeenCalledWith('n1');
+    expect(keepRecovered).toHaveBeenCalledTimes(1);
+    const [copyId, text, , , base] = vi.mocked(keepRecovered).mock.calls[0];
+    expect([text, base]).toEqual(['late text', undefined]);
+    expect(onRescued).toHaveBeenCalledTimes(1);
+    expect(onError).not.toHaveBeenCalled();
+    expect(drafts()).toEqual([]);
+
+    // Typing on updates the same new note, and the dead one is not tried again.
+    act(() => result.current[1]('late text, more'));
+    await act(() => vi.advanceTimersByTimeAsync(400));
+    expect(keepRecovered).toHaveBeenLastCalledWith(
+      copyId,
+      'late text, more',
+      undefined,
+      null,
+      'late text',
+    );
+    expect(onRescued).toHaveBeenCalledTimes(1);
+    expect(save).toHaveBeenCalledTimes(1);
+  });
+
+  it('says so, keeps a draft and retries when the rescue fails too', async () => {
+    vi.mocked(keepRecovered).mockRejectedValueOnce(new Error('disk full'));
+    const { result, onError, onRescued } = setup('', gone());
+    act(() => result.current[1]('late text'));
+    await act(() => vi.advanceTimersByTimeAsync(400));
+    expect(onRescued).not.toHaveBeenCalled();
     expect(onError).toHaveBeenCalledTimes(1);
+    expect(drafts()).toEqual(['late text']);
+    await act(() => vi.advanceTimersByTimeAsync(5000));
+    expect(onRescued).toHaveBeenCalledTimes(1);
+    expect(drafts()).toEqual([]);
+  });
+
+  it('drops its text when the device was erased after it opened', async () => {
+    const save = failing();
+    const { result } = setup('', save);
+    act(() => result.current[1]('private text'));
+    await act(() => vi.advanceTimersByTimeAsync(400));
+    expect(drafts()).toEqual(['private text']);
+
+    resetDrafts();
+    act(() => window.dispatchEvent(new Event('pagehide')));
     await act(() => vi.advanceTimersByTimeAsync(20000));
-    expect(gone).toHaveBeenCalledTimes(1);
+    expect(save).toHaveBeenCalledTimes(1);
+    expect(keepRecovered).not.toHaveBeenCalled();
+    expect(drafts()).toEqual([]);
   });
 
   it('flushes on unmount and exposes open editors for export', async () => {
@@ -255,6 +344,6 @@ describe('useTextAutosave', () => {
     unmount();
     await act(() => vi.advanceTimersByTimeAsync(0));
     expect(save).toHaveBeenLastCalledWith('quicker', 'quick');
-    expect(localStorage.getItem('draft:n1')).toBeNull();
+    expect(drafts()).toEqual([]);
   });
 });

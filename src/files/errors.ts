@@ -7,6 +7,7 @@ const MESSAGES: Record<string, string> = {
   'Folder not found': 'That folder is gone. Pick another one.',
   'Item not found': 'That item is gone. Go back and pick another.',
   'Invalid item': 'That file does not match its type. Import it again.',
+  'File not downloaded yet': 'Open this file once to download it, then try again.',
 };
 
 /** Dexie may wrap the quota error, keeping the original in `inner`. */

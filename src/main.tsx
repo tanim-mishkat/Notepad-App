@@ -12,7 +12,8 @@ import { isNative } from './platform';
 // The native shell already ships every file.
 if (!isNative) registerServiceWorker();
 void requestPersistence();
-recoverDrafts();
+// After the first screen, so a note opening now takes up its own draft first.
+setTimeout(recoverDrafts, 2000);
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>

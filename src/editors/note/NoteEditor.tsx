@@ -40,6 +40,7 @@ export default function NoteEditor({ item }: { item: Item }) {
       const { conflict } = await saveNoteContent(item.id, content, base);
       if (conflict) toast('Edited elsewhere. The other version is saved as a copy.');
     },
+    onRescued: () => toast('This note was deleted elsewhere. Your text is saved as a new note.'),
     onError: () => toast('Could not save this note. Your text is kept and will retry.'),
   });
   // A note the rich view cannot hold opens as Markdown, whatever the preference.

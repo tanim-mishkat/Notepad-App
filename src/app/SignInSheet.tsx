@@ -9,7 +9,8 @@ import { useSingleFlight } from '../ui/useSingleFlight';
 import { loadSync } from './syncControl';
 
 const CODE_LENGTH = 6;
-const RESEND_AFTER_MS = 30_000;
+/** The auth service sends one email a minute by default. */
+const RESEND_AFTER_S = 60;
 
 type Task = 'google' | 'send' | 'resend' | 'verify';
 
@@ -24,12 +25,13 @@ function authMessage(error: unknown, fallback: string): string {
 
 function SignInForm({ onDone }: { onDone: () => void }) {
   const [email, setEmail] = useState('');
+  const [sentTo, setSentTo] = useState('');
   const [code, setCode] = useState('');
   const [step, setStep] = useState<'email' | 'code'>('email');
   const [busy, setBusy] = useState<Task | null>(null);
   const [error, setError] = useState('');
   const [sends, setSends] = useState(0);
-  const [cooling, setCooling] = useState(false);
+  const [wait, setWait] = useState(0);
   const input = useRef<HTMLInputElement>(null);
   const once = useSingleFlight();
 
@@ -40,8 +42,14 @@ function SignInForm({ onDone }: { onDone: () => void }) {
 
   useEffect(() => {
     if (!sends) return;
-    const timer = setTimeout(() => setCooling(false), RESEND_AFTER_MS);
-    return () => clearTimeout(timer);
+    // Against a deadline, since timers slow down in a background tab.
+    const until = Date.now() + RESEND_AFTER_S * 1000;
+    const timer = setInterval(() => {
+      const left = Math.max(0, Math.ceil((until - Date.now()) / 1000));
+      setWait(left);
+      if (!left) clearInterval(timer);
+    }, 1000);
+    return () => clearInterval(timer);
   }, [sends]);
 
   const run = (task: Task, fallback: string, action: () => Promise<void>) =>
@@ -63,18 +71,19 @@ function SignInForm({ onDone }: { onDone: () => void }) {
       await (await loadSync()).signInWithGoogle(location.origin);
     });
 
-  const send = (task: 'send' | 'resend') =>
+  const send = (task: 'send' | 'resend', address: string) =>
     run(task, 'Could not send a code, so try again.', async () => {
-      await (await loadSync()).signInWithEmail(email);
+      await (await loadSync()).signInWithEmail(address);
+      setSentTo(address);
       setCode('');
       setStep('code');
-      setCooling(true);
+      setWait(RESEND_AFTER_S);
       setSends((count) => count + 1);
     });
 
   const verify = (token: string) =>
     run('verify', 'Could not check that code, so try again.', async () => {
-      await (await loadSync()).verifyEmailCode(email, token);
+      await (await loadSync()).verifyEmailCode(sentTo, token);
       toast('Signed in.');
       onDone();
     });
@@ -86,7 +95,11 @@ function SignInForm({ onDone }: { onDone: () => void }) {
 
   if (step === 'email') {
     return (
-      <form key="email" onSubmit={submit(() => send('send'))} className="flex flex-col gap-3 p-2">
+      <form
+        key="email"
+        onSubmit={submit(() => send('send', email))}
+        className="flex flex-col gap-3 p-2"
+      >
         <h2 className="font-semibold">Sign in</h2>
         {!isNative && (
           <Button variant="secondary" loading={busy === 'google'} onClick={google}>
@@ -101,6 +114,7 @@ function SignInForm({ onDone }: { onDone: () => void }) {
           placeholder="Email"
           required
           value={email}
+          readOnly={!!busy}
           onChange={(event) => {
             setEmail(event.target.value);
             setError('');
@@ -117,7 +131,7 @@ function SignInForm({ onDone }: { onDone: () => void }) {
   return (
     <form key="code" onSubmit={submit(() => verify(code))} className="flex flex-col gap-3 p-2">
       <h2 className="font-semibold">Enter code</h2>
-      <p className="text-sm text-text-2 [overflow-wrap:anywhere]">Sent to {email}.</p>
+      <p className="text-sm text-text-2 [overflow-wrap:anywhere]">Sent to {sentTo}.</p>
       <TextField
         ref={input}
         label="Code"
@@ -152,10 +166,11 @@ function SignInForm({ onDone }: { onDone: () => void }) {
         <Button
           variant="ghost"
           loading={busy === 'resend'}
-          disabled={cooling || !!busy}
-          onClick={() => send('resend')}
+          className="tabular-nums"
+          disabled={wait > 0 || !!busy}
+          onClick={() => send('resend', sentTo)}
         >
-          Resend code
+          {wait ? `Resend in ${wait} s` : 'Resend code'}
         </Button>
       </div>
     </form>

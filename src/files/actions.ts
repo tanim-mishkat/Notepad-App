@@ -7,13 +7,14 @@ import {
   getBlob,
   getItem,
   importFiles,
+  MAX_UPLOAD_BYTES,
   restoreItems,
   trashItems,
   type Item,
   type NewItem,
 } from '../db';
 import { flushOpenEditor } from '../app/autosave';
-import { fetchBlob, fetchProblem } from '../app/syncControl';
+import { fetchBlob, fetchProblem, TOO_LARGE_ELSEWHERE } from '../app/syncControl';
 import { pickFiles, saveFile, shareFile } from '../platform';
 import { isSyncConfigured } from '../sync/config';
 import { toast } from '../ui/toast';
@@ -72,6 +73,10 @@ export async function duplicate(id: string) {
     await duplicateItem(id);
     toast('Duplicated');
   } catch (error) {
+    // Bytes that only another device has cannot be fetched by opening the file.
+    const missing = error instanceof Error && error.message === 'File not downloaded yet';
+    const size = missing ? ((await getItem(id).catch(() => undefined))?.size ?? 0) : 0;
+    if (size > MAX_UPLOAD_BYTES) return toast(TOO_LARGE_ELSEWHERE);
     toastError(error, 'Could not duplicate. Try again.');
   }
 }
@@ -87,6 +92,7 @@ async function readItem(id: string): Promise<{ item: Item; blob: Blob } | undefi
       ? new Blob([unsaved ?? item.content ?? ''], { type: 'text/markdown' })
       : await getBlob(id);
   if (!blob && item.size > 0 && isSyncConfigured) {
+    if (item.size > MAX_UPLOAD_BYTES) return void toast(TOO_LARGE_ELSEWHERE);
     try {
       blob = await fetchBlob(id);
     } catch (error) {
