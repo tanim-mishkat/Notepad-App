@@ -63,7 +63,7 @@ export function createSurface({ width, height }: Size): Surface {
   }
 }
 
-function canAllocate(size: Size): boolean {
+export function canAllocate(size: Size): boolean {
   try {
     release(createSurface(size));
     return true;
@@ -72,7 +72,7 @@ function canAllocate(size: Size): boolean {
   }
 }
 
-function toBlob(canvas: Canvas, type: string, quality?: number): Promise<Blob> {
+export function toBlob(canvas: Canvas, type: string, quality?: number): Promise<Blob> {
   if ('convertToBlob' in canvas) return canvas.convertToBlob({ type, quality });
   return new Promise((resolve, reject) => {
     canvas.toBlob(

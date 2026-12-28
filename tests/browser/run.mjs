@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { chromium, firefox, webkit } from 'playwright-core';
 import { build, preview } from 'vite';
+import { pdfjsAssets } from '../../vite-pdfjs-assets.ts';
 
 const BROWSERS = {
   chrome: () => chromium.launch({ channel: 'chrome' }),
@@ -125,7 +126,7 @@ let failed = 0;
 let server;
 try {
   // As in vite.config.ts: the image worker is an ES module.
-  await build({ ...shared, worker: { format: 'es' } });
+  await build({ ...shared, worker: { format: 'es' }, plugins: [pdfjsAssets()] });
   server = await preview(shared);
   const url = server.resolvedUrls.local[0];
   // Browsers side by side, each one's output printed when it is done.

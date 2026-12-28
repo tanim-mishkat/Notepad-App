@@ -36,7 +36,10 @@ const CONVERTERS: Converter[] = [
   { from: 'txt', to: 'md', load: () => import('./txtToMd') },
   { from: 'html', to: 'md', load: () => import('./htmlToMd') },
   { from: 'docx', to: 'md', load: () => import('./docxToMd') },
+  { from: 'pdf', to: 'txt', load: () => import('./pdfToTxt') },
+  { from: 'pdf', to: 'md', load: () => import('./pdfToMd') },
   ...IMAGE_CONVERTERS,
+  ...IMAGE_SOURCES.map((from) => ({ from, to: 'pdf', load: () => import('./imageToPdf') })),
 ];
 
 const LABELS: Record<Format, string> = {

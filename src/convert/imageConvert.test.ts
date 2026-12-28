@@ -25,7 +25,8 @@ describe('image conversions', () => {
     'turns %s into every other image format',
     (extension) => {
       const from = formatOf(`a.${extension}`);
-      expect(targetsFor(from)).toEqual(['jpg', 'png', 'webp', 'avif'].filter((to) => to !== from));
+      const images = ['jpg', 'png', 'webp', 'avif'].filter((to) => to !== from);
+      expect(targetsFor(from)).toEqual([...images, 'pdf']);
     },
   );
 

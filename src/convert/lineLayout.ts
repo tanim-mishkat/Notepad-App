@@ -80,9 +80,9 @@ export function wrapText(text: string, width: number, measure: (text: string) =>
 }
 
 // The line pitch and baseline pdfmake gives Roboto, and Courier for code, at line height 1.2.
-const PITCH = 1.406;
+export const PITCH = 1.406;
 const CODE_PITCH = 1.266;
-const BASELINE = 0.93;
+export const BASELINE = 0.93;
 /** The padding of a code block, as in the vector path. */
 const CODE_PADDING = { x: 8, top: 4, bottom: 2 };
 

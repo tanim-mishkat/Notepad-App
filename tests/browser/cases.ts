@@ -19,6 +19,7 @@ import {
   type Box,
   type RGB,
 } from './images';
+import { asOldSafari, pdfCases, started } from './pdf';
 
 type Check = (ok: boolean, what: string) => void;
 type Case = (check: Check, note: (text: string) => void) => Promise<void>;
@@ -36,12 +37,14 @@ let workerResults = 0;
 
 if (path === 'main') {
   // As on Safari before 16.4: no worker is started and canvases are elements.
-  Object.assign(window, { OffscreenCanvas: undefined });
+  Object.assign(window, { OffscreenCanvas: undefined, Worker: undefined });
+  asOldSafari();
 } else {
   const Real = window.Worker;
   window.Worker = class extends Real {
     constructor(url: string | URL, options?: WorkerOptions) {
       super(url, options);
+      if (String(url).includes('pdf.worker')) started.pdfWorkers++;
       this.addEventListener('message', ({ data }) => {
         if ('result' in data) workerResults++;
       });
@@ -454,11 +457,11 @@ async function run(name: string): Promise<Report> {
   };
   const before = workerResults;
   try {
-    await CASES[name](check, (text) => report.notes.push(text));
+    await (CASES[name] ?? pdfCases[name])(check, (text) => report.notes.push(text));
   } catch (error) {
     check(false, String(error));
   }
-  if (path === 'worker' && report.checks) {
+  if (path === 'worker' && report.checks && name in CASES) {
     check(workerResults > before, 'no result came from a worker');
   }
   return report;
@@ -470,4 +473,4 @@ declare global {
   }
 }
 
-window.suite = { names: Object.keys(CASES), hasWorkerPath, run };
+window.suite = { names: Object.keys({ ...CASES, ...pdfCases }), hasWorkerPath, run };

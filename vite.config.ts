@@ -3,11 +3,13 @@ import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
 import { defineConfig } from 'vite';
 import { VitePWA } from 'vite-plugin-pwa';
+import { pdfjsAssets } from './vite-pdfjs-assets.ts';
 
 export default defineConfig({
   plugins: [
     react(),
     tailwindcss(),
+    pdfjsAssets(),
     VitePWA({
       // A new version waits for the next launch, so nothing reloads mid-task.
       registerType: 'prompt',
@@ -32,7 +34,9 @@ export default defineConfig({
         ],
       },
       workbox: {
-        globPatterns: ['**/*.{js,css,html,svg,png,ico,woff2,wasm}'],
+        // The last three are what pdf.js reads: without them some PDFs, CJK above all,
+        // would not show offline.
+        globPatterns: ['**/*.{js,css,html,svg,png,ico,woff2,wasm,bcmap,pfb,icc}'],
         // Lazy tool chunks must be precached to work offline.
         maximumFileSizeToCacheInBytes: 8 * 1024 * 1024,
         navigateFallback: '/index.html',

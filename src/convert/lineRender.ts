@@ -35,10 +35,17 @@ const fontOf = ({ size, bold, code }: LineBlock) =>
     ? `${size}px "Courier New", monospace`
     : `${bold ? 'bold ' : ''}${size}px ${FAMILY}, system-ui, sans-serif`;
 
+export interface DrawOptions {
+  /** Text alone, to lay over something, instead of on white. */
+  transparent?: boolean;
+  /** Make the block only as wide as its longest line. */
+  shrink?: boolean;
+}
+
 /** Draws text with the browser, which covers every script the device has a font for. */
-export async function createLineDrawer(): Promise<Draw> {
+export async function createLineDrawer({ transparent, shrink }: DrawOptions = {}): Promise<Draw> {
   const canvas = document.createElement('canvas');
-  const context = canvas.getContext('2d', { alpha: false });
+  const context = canvas.getContext('2d', { alpha: !!transparent });
   if (!context) throw new Error('This device cannot draw PDF pages');
   // The font is only for looks: without it text is drawn in the system's, and the next
   // export tries again.
@@ -59,8 +66,10 @@ export async function createLineDrawer(): Promise<Draw> {
     canvas.width = Math.floor(block.width * SCALE);
     canvas.height = Math.round(height * SCALE);
     context!.setTransform(SCALE, 0, 0, SCALE, 0, 0);
-    context!.fillStyle = block.code ? FILL : 'white';
-    context!.fillRect(0, 0, block.width, height + 1);
+    if (!transparent) {
+      context!.fillStyle = block.code ? FILL : 'white';
+      context!.fillRect(0, 0, block.width, height + 1);
+    }
     context!.fillStyle = block.color ?? 'black';
     context!.font = font;
     context!.direction = line.rtl ? 'rtl' : 'ltr';
@@ -75,10 +84,16 @@ export async function createLineDrawer(): Promise<Draw> {
 
   return (block) => {
     const font = fontOf(block);
-    const lines = layoutLines(block, (text) => {
+    const measure = (text: string) => {
       context.font = font;
       return context.measureText(text).width;
-    });
+    };
+    let lines = layoutLines(block, measure);
+    if (shrink) {
+      const width = Math.ceil(Math.max(1, ...lines.map((line) => measure(line.text))));
+      block = { ...block, width };
+      lines = lines.map((line) => (line.rtl ? { ...line, x: width } : line));
+    }
     return lines.map((line) => draw(block, font, line));
   };
 }
