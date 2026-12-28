@@ -10,6 +10,8 @@ export const SESSION_LOST = 'session-lost';
 export const DEVICE_FULL = 'device-full';
 /** Everything is synced except items the server refused; they are tried again later. */
 export const ITEM_FAILED = 'item-failed';
+/** Comes with the state `synced`: only files that failed to transfer are left, to be retried. */
+export const FILES_WAITING = 'files-waiting';
 
 export interface SyncStatus {
   /** `starting` until the stored session has been read. */

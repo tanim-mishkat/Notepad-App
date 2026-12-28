@@ -201,7 +201,8 @@ export function saveNoteContent(
   });
 }
 
-export function moveItems(ids: string[], parentId: string | null): Promise<void> {
+export async function moveItems(ids: string[], parentId: string | null): Promise<void> {
+  if (!ids.length) return;
   return db.transaction('rw', db.items, async () => {
     await assertCanMove(ids, parentId);
     const taken = await takenNames(parentId);

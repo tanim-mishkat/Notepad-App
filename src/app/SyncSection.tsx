@@ -3,6 +3,7 @@ import { useState } from 'react';
 import { toastError } from '../files/errors';
 import {
   DEVICE_FULL,
+  FILES_WAITING,
   ITEM_FAILED,
   OTHER_ACCOUNT,
   SESSION_LOST,
@@ -25,10 +26,12 @@ const PROBLEMS: Record<string, string> = {
   [ITEM_FAILED]: 'Some items could not be synced.',
 };
 
-function statusLine({ state, pending, lastSyncedAt }: SyncStatus): string {
+function statusLine({ state, pending, lastSyncedAt, error }: SyncStatus): string {
   if (state === 'syncing') return 'Syncing…';
   const waiting = pending ? `${pending} waiting` : '';
   if (state === 'offline') return waiting ? `Offline · ${waiting}` : 'Offline';
+  // Everything else is synced; these retry on their own.
+  if (error === FILES_WAITING) return 'Some files are waiting for a better connection.';
   if (waiting) return waiting;
   return lastSyncedAt ? `Synced · ${formatRelativeTime(lastSyncedAt)}` : 'Synced';
 }
