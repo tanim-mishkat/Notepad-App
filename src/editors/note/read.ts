@@ -1,11 +1,32 @@
 // Markdown into editor JSON, from `marked`'s tokens. Nothing is dropped: what the
 // editor has no node for stays as literal text.
 import type { JSONContent } from '@tiptap/core';
-import { Marked, type Token, type Tokens } from 'marked';
+import { Lexer, Marked, type Token, type TokenizerObject, type Tokens } from 'marked';
+import { capNesting } from '../../convert/shared';
 
 export type Mark = NonNullable<JSONContent['marks']>[number];
 
-const marked = new Marked({ gfm: true, breaks: false });
+// Only `~~` strikes text through: `H~2~O` keeps its tildes.
+const strike: TokenizerObject = {
+  del: (source) => (source.startsWith('~~') ? false : undefined),
+};
+
+// `marked` reads a task with nothing in it as plain brackets.
+export function completeTask(item: Tokens.ListItem) {
+  const box = /^[-+*][ \t]+(\[([ xX])\])$/.exec(item.raw.trim());
+  if (!box) return;
+  item.task = true;
+  item.checked = box[2] !== ' ';
+  item.tokens = [{ type: 'checkbox', raw: box[1]!, checked: item.checked }];
+}
+
+/** Markdown as it renders elsewhere. */
+export const spec = new Marked({ gfm: true, breaks: false }).use({ tokenizer: strike });
+
+// The reader takes no link definitions: they, and the links naming them, stay as typed.
+const marked = new Marked({ gfm: true, breaks: false }).use({
+  tokenizer: { ...strike, def: () => undefined },
+});
 export const lex = (markdown: string) => marked.lexer(markdown);
 
 const BREAK_TAG = /^<br\s*\/?>$/i;
@@ -51,6 +72,12 @@ function pushBreak(out: JSONContent[]) {
 }
 
 const STYLES: Record<string, string> = { strong: 'bold', em: 'italic', del: 'strike' };
+const isLink = ({ type }: Mark) => type === 'link';
+const hasLink = (tokens: Token[]): boolean =>
+  tokens.some(
+    (token) =>
+      token.type === 'link' || ('tokens' in token && !!token.tokens && hasLink(token.tokens)),
+  );
 
 function inline(tokens: Token[], marks: Mark[] = [], out: JSONContent[] = []): JSONContent[] {
   for (const token of tokens) {
@@ -80,21 +107,24 @@ function inline(tokens: Token[], marks: Mark[] = [], out: JSONContent[] = []): J
       case 'br':
         pushBreak(out);
         break;
-      // A loose task list keeps its box among the words.
-      case 'checkbox':
-        break;
       case 'link': {
         const { href, title } = token as Tokens.Link;
         const attrs = { href: decode(href), title: title ? decode(title) : null };
-        // A link with no text has nothing to hang on.
-        if (!children?.length) pushText(out, token.raw, marks);
+        // A link with no text has nothing to hang on, and one inside it would replace it.
+        if (!children?.length || hasLink(children)) pushText(out, token.raw, marks);
         else inline(children, add(marks, { type: 'link', attrs }), out);
         break;
       }
       case 'image': {
         const { href, title, text } = token as Tokens.Image;
-        const alt = children ? plainText(inline(children)) : decode(text);
-        const link = marks.filter(({ type }) => type === 'link');
+        const inside = children ? inline(children) : [];
+        // A link or image in the description has an address that only the source holds.
+        if (inside.some((child) => child.type !== 'text' || child.marks?.some(isLink))) {
+          pushText(out, token.raw, marks);
+          break;
+        }
+        const alt = children ? plainText(inside) : decode(text);
+        const link = marks.filter(isLink);
         out.push({
           ...node('image', undefined, {
             src: decode(href),
@@ -126,15 +156,54 @@ const paragraph = (content: JSONContent[]) =>
 
 const literal = (raw: string) => paragraph(inline([{ type: 'text', raw, text: raw.trim() }]));
 
+const NUMBER = /^[ \t]*(\d{1,9})[.)]/;
+
+/** Numbers that count up, or all repeat the first, can be written again from the start. */
+export function countsUp({ items }: Tokens.List): boolean {
+  const numbers = items.map((item) => Number(NUMBER.exec(item.raw)?.[1]));
+  const [first = 0] = numbers;
+  return numbers.every((n, i) => n === first + i) || numbers.every((n) => n === first);
+}
+
+// `marked` leaves a task's box at the head of its item or, in a loose list, of the first
+// paragraph. Under a head box it may also copy the box into the words, or take it from the
+// wrong paragraph, so those are read again from their text.
+const reread = (token: Token): Token =>
+  token.type === 'paragraph' || token.type === 'text'
+    ? { ...token, tokens: Lexer.lexInline((token as Tokens.Text).text, marked.defaults) }
+    : token;
+
+function withoutBox([head, ...rest]: Token[]): Token[] {
+  if (head?.type === 'checkbox') return rest.map(reread);
+  const { tokens = [] } = head as Tokens.Paragraph;
+  return [
+    { ...head, tokens: tokens.filter((token) => token.type !== 'checkbox') } as Token,
+    ...rest,
+  ];
+}
+
+/** A box that is not a task's stays at the start of its line, as text. */
+function boxed([box, ...rest]: Token[]): Token[] {
+  const [next, ...after] = rest.map(reread);
+  if (next?.type !== 'text' && next?.type !== 'paragraph') {
+    const alone = { type: 'paragraph', raw: box!.raw, text: box!.raw, tokens: [box!] };
+    return next ? [alone, next, ...after] : [alone];
+  }
+  return [{ ...next, tokens: [box!, ...(next as Tokens.Text).tokens!] } as Token, ...after];
+}
+
 function lists(list: Tokens.List): JSONContent[] {
+  // Its own numbers would be lost, so the list stays as the lines it is.
+  if (list.ordered && !countsUp(list)) return list.raw.split(/\n[ \t]*\n/).map(literal);
   const out: JSONContent[] = [];
   for (const item of list.items) {
+    completeTask(item);
     const task = item.task && !list.ordered;
-    const content = blocks(item.tokens.filter((token) => token.type !== 'checkbox'));
+    let tokens: Token[] = item.tokens;
+    if (task) tokens = withoutBox(tokens);
+    else if (tokens[0]?.type === 'checkbox') tokens = boxed(tokens);
+    const content = blocks(tokens);
     if (content[0]?.type !== 'paragraph') content.unshift(node('paragraph'));
-    // A numbered list has no checkboxes, so the brackets stay as text.
-    const box = !task && item.tokens.find((token) => token.type === 'checkbox');
-    if (box) content[0] = paragraph([{ type: 'text', text: box.raw }, ...inline(item.tokens)]);
 
     const type = list.ordered ? 'orderedList' : task ? 'taskList' : 'bulletList';
     let current = out.at(-1);
@@ -149,15 +218,53 @@ function lists(list: Tokens.List): JSONContent[] {
   return out;
 }
 
-function table({ header, rows, align }: Tokens.Table): JSONContent {
-  const row = (cells: Tokens.TableCell[], type: string) =>
+/** The cells of one line of a table, as written. */
+export function cellsIn(line: string): string[] {
+  const trimmed = line.trim();
+  // A pipe after an odd number of backslashes is part of the cell.
+  const cells = trimmed.split(/\|(?<=(?<!\\)(?:\\\\)*\|)/);
+  if (trimmed.startsWith('|')) cells.shift();
+  if (cells.length && !cells.at(-1)!.trim() && trimmed.endsWith('|')) cells.pop();
+  return cells;
+}
+
+/** The cells of each row below the header, including any that `marked` leaves out. */
+export const tableRows = ({ raw }: Tokens.Table) =>
+  raw
+    .split('\n')
+    .slice(2)
+    .filter((line) => line.trim())
+    .map(cellsIn);
+
+function table(token: Tokens.Table): JSONContent {
+  const { header, rows, align } = token;
+  const written = tableRows(token);
+  const width = written.reduce((most, cells) => Math.max(most, cells.length), header.length);
+  const row = (cells: Token[][], type: string) =>
     node(
       'tableRow',
-      cells.map((cell, i) =>
-        node(type, [paragraph(inline(cell.tokens))], align[i] ? { align: align[i] } : undefined),
+      Array.from({ length: width }, (_, i) =>
+        node(type, [paragraph(inline(cells[i] ?? []))], align[i] ? { align: align[i] } : undefined),
       ),
     );
-  return node('table', [row(header, 'tableHeader'), ...rows.map((r) => row(r, 'tableCell'))]);
+  // `marked` drops what lies beyond the header's columns; the table is widened to hold it.
+  const extra = (cell: string) =>
+    Lexer.lexInline(cell.trim().replaceAll('\\|', '|'), marked.defaults);
+  return node('table', [
+    row(
+      header.map((cell) => cell.tokens),
+      'tableHeader',
+    ),
+    ...rows.map((cells, i) =>
+      row(
+        [
+          ...cells.map((cell) => cell.tokens),
+          ...(written[i]?.slice(header.length) ?? []).map(extra),
+        ],
+        'tableCell',
+      ),
+    ),
+  ]);
 }
 
 export function blocks(tokens: Token[]): JSONContent[] {
@@ -190,7 +297,7 @@ export function blocks(tokens: Token[]): JSONContent[] {
       case 'code': {
         const { lang, text } = token as Tokens.Code;
         const content = text ? [{ type: 'text', text }] : [];
-        out.push(node('codeBlock', content, { language: lang || null }));
+        out.push(node('codeBlock', content, { language: lang ? decode(lang) : null }));
         break;
       }
       case 'blockquote': {
@@ -285,40 +392,78 @@ export const defuse = (markdown: string): string =>
     )
     .join('');
 
-// `marked` turns tabs inside list items into spaces, code included. In code, where no
-// entity can stand for them, they travel as a character the text does not use.
-function holdTabs(markdown: string): [string, string] {
-  if (!markdown.includes('\t')) return [markdown, ''];
-  let code = 0xe000;
-  while (markdown.includes(String.fromCharCode(code))) code++;
-  const held = String.fromCharCode(code);
+const CLOSING = /^[ \t>]*(`{3,}|~{3,})[ \t]*\r?$/;
+
+/** Rewrites the lines outside fenced code, and what lies past the fence's column inside. */
+function eachLine(
+  markdown: string,
+  outside: (line: string) => string,
+  inside: (code: string) => string,
+): string {
   let fence: { column: number; marks: string } | undefined;
   const lines = markdown.split('\n').map((line) => {
     if (!fence) {
       const open = FENCE.exec(line);
       if (open) fence = { column: open[1]!.length, marks: open[2]! };
-      return line.replace(ESCAPE_OR_CODE, (span) => span.replaceAll('\t', held));
+      return outside(line);
     }
-    const end = /^[ \t>]*(`{3,}|~{3,})[ \t]*\r?$/.exec(line)?.[1];
-    if (end?.startsWith(fence.marks)) {
+    if (CLOSING.exec(line)?.[1]?.startsWith(fence.marks)) {
       fence = undefined;
       return line;
     }
-    return line.slice(0, fence.column) + line.slice(fence.column).replaceAll('\t', held);
+    return line.slice(0, fence.column) + inside(line.slice(fence.column));
   });
-  return [lines.join('\n'), held];
+  return lines.join('\n');
 }
 
-function releaseTabs(content: JSONContent[], held: string) {
-  for (const child of content) {
-    if (child.text) child.text = child.text.replaceAll(held, '\t');
-    if (child.content) releaseTabs(child.content, held);
+// `marked` turns tabs inside list items into spaces, and ends a heading or a table at a
+// line or paragraph separator. Where no entity can stand for them, each travels as a
+// character the text does not use.
+export function hold(markdown: string): [string, [string, string][]] {
+  const held: [string, string][] = [];
+  let code = 0xe000;
+  const spare = (character: string) => {
+    while (markdown.includes(String.fromCharCode(code))) code++;
+    const stand = String.fromCharCode(code++);
+    held.push([stand, character]);
+    return stand;
+  };
+  let source = markdown;
+  if (source.includes('\t')) {
+    const tab = spare('\t');
+    source = eachLine(
+      source,
+      (line) => line.replace(ESCAPE_OR_CODE, (span) => span.replaceAll('\t', tab)),
+      (text) => text.replaceAll('\t', tab),
+    );
   }
+  for (const separator of ['\u2028', '\u2029']) {
+    if (source.includes(separator)) source = source.replaceAll(separator, spare(separator));
+  }
+  return [source, held];
+}
+
+/** Puts the held characters back wherever they ended up. */
+export function release<T>(value: T, held: [string, string][]): T {
+  if (typeof value === 'string') {
+    return held.reduce<string>((text, [stand, was]) => text.replaceAll(stand, was), value) as T;
+  }
+  if (Array.isArray(value)) return value.map((item) => release(item, held)) as T;
+  if (!value || typeof value !== 'object') return value;
+  return Object.fromEntries(
+    Object.entries(value).map(([key, item]) => [key, release(item, held)]),
+  ) as T;
+}
+
+/** The tokens of some Markdown and the editor blocks they make. */
+export function readBlocks(markdown: string): { tokens: Token[]; content: JSONContent[] } {
+  const [source, held] = hold(capNesting(markdown));
+  const tokens = lex(source);
+  const content = blocks(tokens);
+  return { tokens, content: held.length ? release(content, held) : content };
 }
 
 export function readDocument(markdown: string): JSONContent {
-  const [source, held] = holdTabs(defuse(markdown));
-  const content = blocks(lex(source));
-  if (held) releaseTabs(content, held);
+  const { content } = readBlocks(defuse(markdown));
   return node('doc', content.length ? content : [node('paragraph')]);
 }

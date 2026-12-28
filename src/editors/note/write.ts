@@ -2,8 +2,8 @@
 // spelled more carefully until it says the same thing.
 import type { JSONContent } from '@tiptap/core';
 import type { Node } from '@tiptap/pm/model';
-import { narrowEmphasis, withoutEmphasis } from './emphasis';
-import { FRAGILE, blocks, lex, prose, pushText, type Mark } from './read';
+import { EMPHASIS, isEmphasis, narrowEmphasis, withoutEmphasis } from './emphasis';
+import { FRAGILE, prose, pushText, readBlocks, type Mark } from './read';
 
 type Context = 'text' | 'heading' | 'cell';
 
@@ -113,7 +113,11 @@ function tidy(content: JSONContent[]): JSONContent[] {
     else if (isBreak(atom)) {
       const next = content[i + 1]?.marks ?? [];
       const marks = (content[i - 1]?.marks ?? []).filter(
-        (mark) => mark.type !== 'code' && next.some((other) => markKey(other) === markKey(mark)),
+        (mark) =>
+          mark.type !== 'code' &&
+          next.some((other) => markKey(other) === markKey(mark)) &&
+          // A link that is its own address ends with it, so two of them stay two.
+          !(mark.type === 'link' && address(mark, [content[i - 1]!])),
       );
       // A bare newline only holds between two lines of text; elsewhere it is `<br>`.
       const inside =
@@ -142,6 +146,9 @@ function arrange(content: JSONContent[], context: Context): JSONContent[] {
 // Spelling
 
 const PUNCTUATION = /[!-/:-@[-`{-~]/g;
+// A closing bracket is escaped only where it could end a link or an image. Elsewhere `\)`
+// and `\]` are left to whoever typed them, as in LaTeX.
+const OPENING = /[!-(*-/:-@[\\^-`{-~]/g;
 // The lookbehind stops a long word from being scanned again from each of its letters.
 const URL =
   /((?:(?:https?|ftp):\/\/|www\.)[^\s<]+|(?<![\w.+-])[\w.+-]+@[\w-]+(?:\.[\w-]*[\p{L}\d])+)/iu;
@@ -149,6 +156,7 @@ const AUTOLINK = new RegExp(`^${URL.source}$`, 'iu');
 const ENTITY = /&(?=(?:#\d+|#x[\da-f]+|[a-z][a-z\d]*);)/gi;
 // A pair of brackets needs no escape when nothing around it can give it a meaning.
 const BRACKETS = /(?<![[\]])(\[(?:[^![\]\n^][^[\]\n]*)?\](?![([\]:]))|[[\]]/g;
+const SEPARATORS = /[\u2028\u2029]/g;
 const TASK_BOX = /^\[\s*[xX]?\s*\]$/;
 
 const escapeSyntax = (text: string, linked: boolean) =>
@@ -158,22 +166,26 @@ const escapeSyntax = (text: string, linked: boolean) =>
     .replace(/<(?=\S)/g, '\\<')
     .replace(ENTITY, '&amp;')
     .replace(BRACKETS, (found, pair: string | undefined, at: number, whole: string) => {
-      if (!pair) return `\\${found}`;
+      if (!pair) return found === ']' && !linked ? found : `\\${found}`;
       // At the start of a line `[x]` would be read back as a task.
       const task = TASK_BOX.test(pair) && !/\S[^\n]*$/.test(whole.slice(0, at));
-      return linked || task ? `\\[${pair.slice(1, -1)}\\]` : pair;
+      if (linked) return `\\[${pair.slice(1, -1)}\\]`;
+      return task ? `\\${pair}` : pair;
     });
 
 function escapeText(text: string, full: boolean, linked: boolean): string {
   // Nothing is escaped inside an address that will be linked as it stands.
   const escaped = full
-    ? text.replace(PUNCTUATION, '\\$&')
+    ? text.replace(linked ? PUNCTUATION : OPENING, '\\$&')
     : text
         .split(new RegExp(URL, 'giu'))
         .map((part, i) => (i % 2 && !linked ? part : escapeSyntax(part, linked)))
         .join('');
-  // Inside a list `marked` would turn a tab into spaces.
-  return escaped.replace(/\t/g, '&#9;');
+  // Inside a list `marked` would turn a tab into spaces, and a line or paragraph
+  // separator ends a heading or a table.
+  return escaped
+    .replace(/\t/g, '&#9;')
+    .replace(SEPARATORS, (char) => `&#x${char.charCodeAt(0).toString(16)};`);
 }
 
 const longestRun = (text: string) =>
@@ -214,6 +226,24 @@ const image = ({ attrs }: JSONContent) =>
     '&#9;',
   );
 
+// Markdown reads no delimiter beside a blank, so emphasis neither starts nor ends on one.
+const isBlank = (atom: JSONContent) =>
+  isBreak(atom) || (atom.text !== undefined && !isCode(atom) && !atom.text.trim());
+
+/** Gives the blanks at the ends of emphasised text atoms of their own. */
+function splitBlanks(atom: JSONContent): JSONContent[] {
+  const { text } = atom;
+  if (text === undefined || isCode(atom) || !atom.marks?.some(isEmphasis)) return [atom];
+  const start = text.length - text.trimStart().length;
+  const end = Math.max(start, text.trimEnd().length);
+  return [text.slice(0, start), text.slice(start, end), text.slice(end)]
+    .filter(Boolean)
+    .map((part) => ({ ...atom, text: part }));
+}
+
+// Which mark is left whole when two cross: a link first, then a line through the text.
+const level = (mark: Mark) => (mark.type === 'link' ? 2 : mark.type === 'strike' ? 1 : 0);
+
 /** The text of a link that is nothing but its own address. */
 function address(link: Mark, content: JSONContent[]): string | undefined {
   const [only] = content;
@@ -225,7 +255,8 @@ function address(link: Mark, content: JSONContent[]): string | undefined {
 }
 
 /** Inline content as Markdown: links outermost, code innermost, emphasis properly nested. */
-function emit(content: JSONContent[], style: Style): string {
+function emit(atoms: JSONContent[], style: Style): string {
+  const content = atoms.flatMap(splitBlanks);
   // How far each mark of an atom runs unbroken.
   const ends: Map<string, number>[] = [];
   for (let i = content.length - 1; i >= 0; i--) {
@@ -273,13 +304,33 @@ function emit(content: JSONContent[], style: Style): string {
 
   const linked = () => open.size > 0 && [...open].some((key) => key.startsWith('link '));
 
+  /** A blank that emphasis steps around. One that begins a link belongs to the link. */
+  const gap = (i: number) =>
+    isBlank(content[i]!) && pending(content[i]!).every((mark) => mark.type !== 'link');
+
+  /** Ends emphasis early where a mark that must stay whole starts inside and runs on. */
+  function clip(mark: Mark, from: number, end: number, to: number): number {
+    for (let i = from + 1; i < end; i++) {
+      const before = content[i - 1]!.marks ?? [];
+      const crosses = pending(content[i]!).some(
+        (other) =>
+          level(other) > level(mark) &&
+          !before.some((held) => markKey(held) === markKey(other)) &&
+          Math.min(ends[i]!.get(markKey(other))!, to) > end,
+      );
+      if (crosses) end = i;
+    }
+    while (end > from + 1 && gap(end - 1)) end--;
+    return end;
+  }
+
   function run(from: number, to: number): string {
     let out = '';
     for (let i = from; i < to;) {
       // The mark that runs furthest goes outside.
       let best: Mark | undefined;
       let end = i;
-      for (const mark of pending(content[i]!)) {
+      for (const mark of gap(i) ? [] : pending(content[i]!)) {
         const reach = Math.min(ends[i]!.get(markKey(mark))!, to);
         const outer = reach === end && RANK.indexOf(mark.type) < RANK.indexOf(best!.type);
         if (reach > end || outer) [best, end] = [mark, reach];
@@ -290,6 +341,7 @@ function emit(content: JSONContent[], style: Style): string {
         i = next;
         continue;
       }
+      if (best.type !== 'link') end = clip(best, i, end, to);
       open.add(markKey(best));
       // `<www.…>` is not a link, so only the bare form of those will do.
       const own =
@@ -367,17 +419,21 @@ function signature(content: JSONContent[]) {
     // The reader links a bare address by itself.
     const own = link && atom.text && address(link, [atom]);
     if (own) addresses.push(own);
-    const marks = (atom.marks ?? [])
-      .filter((mark) => mark !== link || !own)
-      .map(markKey)
-      .sort()
-      .join();
+    const kept = (atom.marks ?? []).filter((mark) => mark !== link || !own);
+    const key = (list: Mark[]) => list.map(markKey).sort().join();
+    const marks = key(kept);
+    // Bold or italic on a blank is nothing to see.
+    const blankMarks = isCode(atom) ? marks : key(kept.filter((mark) => !isEmphasis(mark)));
     if (atom.type === 'image') {
       const { src, alt, title } = atom.attrs ?? {};
       say(JSON.stringify([String(src ?? ''), alt || '', title || '']), `image ${marks}`);
     } else if (atom.type === 'softBreak') say('\n', '');
     else if (isBreak(atom)) say('\u21b5', 'break');
-    else atom.text!.split(/(\n)/).forEach((part) => part && say(part, part === '\n' ? '' : marks));
+    else {
+      for (const part of atom.text!.split(/(\n|[^\S\n]+)/)) {
+        if (part) say(part, part === '\n' ? '' : part.trim() ? marks : blankMarks);
+      }
+    }
   }
   return { text: JSON.stringify(parts), addresses };
 }
@@ -389,8 +445,7 @@ function reads(markdown: string, content: JSONContent[], context: Context): bool
       : context === 'cell'
         ? `| ${markdown} |\n| --- |`
         : markdown;
-  const tokens = lex(source);
-  const found = blocks(tokens);
+  const { tokens, content: found } = readBlocks(source);
   const type = context === 'text' ? 'paragraph' : context === 'heading' ? 'heading' : 'table';
   if (found.length !== 1 || found[0]!.type !== type) return false;
   const [block] = found;
@@ -413,6 +468,33 @@ const withoutLinkedCode = (content: JSONContent[]) =>
       : atom,
   );
 
+/** One unbroken stretch of bold, italic or strike. */
+interface Run {
+  mark: Mark;
+  from: number;
+  to: number;
+}
+
+function runs(units: JSONContent[]): Run[] {
+  return EMPHASIS.flatMap((type) => {
+    const found: Run[] = [];
+    units.forEach((unit, i) => {
+      const mark = unit.marks?.find((held) => held.type === type);
+      if (!mark) return;
+      const previous = found.at(-1);
+      if (previous?.to === i) previous.to++;
+      else found.push({ mark, from: i, to: i + 1 });
+    });
+    return found;
+  });
+}
+
+const addRuns = (units: JSONContent[], added: Run[]) =>
+  units.map((unit, i) => {
+    const marks = added.filter(({ from, to }) => i >= from && i < to).map(({ mark }) => mark);
+    return marks.length ? { ...unit, marks: [...(unit.marks ?? []), ...marks] } : unit;
+  });
+
 function verified(content: JSONContent[], context: Context): string {
   const attempt = (meant: JSONContent[]) => {
     for (const style of STYLES) {
@@ -423,15 +505,35 @@ function verified(content: JSONContent[], context: Context): string {
   };
   const exact = attempt(content);
   if (exact !== undefined) return exact;
-  // Emphasis that would come back as literal asterisks is narrowed, or failing that dropped.
-  const narrowed = attempt(tidy(narrowEmphasis(content)));
+  // Emphasis that would come back as literal asterisks is narrowed to where it is read.
+  let units = tidy(narrowEmphasis(content));
+  const narrowed = attempt(units);
   if (narrowed !== undefined) return narrowed;
-  const plain = tidy(withoutEmphasis(content));
-  return (
-    attempt(plain) ??
-    attempt(tidy(withoutLinkedCode(plain))) ??
-    spell(plain, STYLES.at(-1)!, context)
-  );
+
+  let bare = tidy(withoutEmphasis(units));
+  let best = attempt(bare);
+  if (best === undefined) {
+    units = withoutLinkedCode(units);
+    bare = tidy(withoutEmphasis(units));
+    best = attempt(bare);
+  }
+  if (best === undefined) return spell(bare, STYLES.at(-1)!, context);
+
+  // What still cannot be spelled is dropped, and only that: the stretches go back on in
+  // halves, each half that fails being halved again.
+  let kept = withoutEmphasis(units);
+  const restore = (group: Run[]) => {
+    const next = addRuns(kept, group);
+    const markdown = attempt(tidy(next));
+    if (markdown !== undefined) [kept, best] = [next, markdown];
+    else if (group.length > 1) {
+      const half = Math.ceil(group.length / 2);
+      restore(group.slice(0, half));
+      restore(group.slice(half));
+    }
+  };
+  restore(runs(units));
+  return best;
 }
 
 // Nodes are immutable, so the same object is written the same way every time.
@@ -493,7 +595,7 @@ function writeItem(item: Node, marker: string): string {
       body += (tight ? '\n' : '\n\n') + block;
     });
     const indent = ' '.repeat(marker.length + 1);
-    markdown = `${marker} ${box}${body.replace(/\n(?=.)/g, `\n${indent}`)}`;
+    markdown = `${marker} ${box}${body.replace(/\n(?=[^\n])/g, `\n${indent}`)}`;
   }
   items.set(item, [marker, markdown]);
   return markdown;
@@ -539,9 +641,14 @@ function writeCode(block: Node): string {
     .trim();
   // Only a tilde fence may be followed by a backtick.
   const mark = language.includes('`') ? '~' : '`';
+  // Backslashes and entities are read in it, and a mark at its start would join the fence.
+  const info = language
+    .replace(/\\/g, '\\\\')
+    .replace(ENTITY, '&amp;')
+    .replace(/^(?=[`~])/, ' ');
   const runs = code.match(new RegExp(`${mark}+`, 'g')) ?? [];
   const fence = mark.repeat(runs.reduce((length, run) => Math.max(length, run.length + 1), 3));
-  return code ? `${fence}${language}\n${code}\n${fence}` : `${fence}${language}\n${fence}`;
+  return code ? `${fence}${info}\n${code}\n${fence}` : `${fence}${info}\n${fence}`;
 }
 
 function writeBlock(block: Node, alternate: boolean): string {

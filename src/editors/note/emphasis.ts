@@ -2,7 +2,8 @@
 // on its inner side or a space on its outer side (CommonMark "flanking").
 import type { JSONContent } from '@tiptap/core';
 
-const EMPHASIS = ['bold', 'italic', 'strike'];
+export const EMPHASIS = ['bold', 'italic', 'strike'];
+export const isEmphasis = (mark: { type: string }) => EMPHASIS.includes(mark.type);
 const SPACE = /\s/u;
 const PUNCTUATION = /[\p{P}\p{S}]/u;
 const graphemes = new Intl.Segmenter();
@@ -64,7 +65,5 @@ export function narrowEmphasis(content: JSONContent[]): JSONContent[] {
 
 export const withoutEmphasis = (content: JSONContent[]): JSONContent[] =>
   content.map((node) =>
-    node.marks
-      ? { ...node, marks: node.marks.filter((mark) => !EMPHASIS.includes(mark.type)) }
-      : node,
+    node.marks ? { ...node, marks: node.marks.filter((mark) => !isEmphasis(mark)) } : node,
   );

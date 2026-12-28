@@ -1,8 +1,9 @@
-import { Fragment, Slice, type Node } from '@tiptap/pm/model';
+import { Fragment, Slice, type Node, type Schema } from '@tiptap/pm/model';
 import type { EditorView } from '@tiptap/pm/view';
 import { toLinkHref } from './links';
-import { isLossless, parseMarkdown } from './markdown';
-import { lex } from './read';
+import { isLossless } from './markdown';
+import { lex, readDocument } from './read';
+import { writeDocument } from './write';
 
 // Headings, lists, fences, tables and quotes. `__init__` or `2 * 3 * 4` stay as copied.
 const hasBlocks = (text: string) =>
@@ -11,6 +12,27 @@ const hasBlocks = (text: string) =>
       ['heading', 'list', 'blockquote', 'table'].includes(token.type) ||
       (token.type === 'code' && /^\s*(```|~~~)/.test(token.raw)),
   );
+
+// The only respellings a conversion may make: bullet and number markers, table rules.
+const essence = (markdown: string) =>
+  markdown
+    .split(/\r\n?|\n/)
+    .filter((line) => !(/^[>|: \t-]*$/.test(line) && line.includes('|') && line.includes('-')))
+    .map((line) =>
+      line
+        .replace(/^([ \t>]*(?:[-+*][ \t]+)*)[*+](?=\s|$)/, '$1-')
+        .replace(/^([ \t>]*\d{1,9})\)(?=\s|$)/, '$1.'),
+    )
+    .join('')
+    .replace(/\s/g, '');
+
+/** The text as rich content, if it is Markdown that would be stored as it was copied. */
+function converted(schema: Schema, text: string): Node | undefined {
+  // In this order: `isLossless` also turns away text too deep for the parser.
+  if (!isLossless(text) || !hasBlocks(text)) return undefined;
+  const doc = schema.nodeFromJSON(readDocument(text));
+  return essence(writeDocument(doc)) === essence(text) ? doc : undefined;
+}
 
 const inCell = ({ state }: EditorView) => {
   const { $from } = state.selection;
@@ -59,11 +81,8 @@ export function pasteMarkdown(view: EditorView, event: ClipboardEvent): boolean 
   // An address pasted over a selection links it.
   if (!selection.empty && !/\s/.test(text) && toLinkHref(text)) return false;
 
-  let slice: Slice;
-  if (!shift && !inCell(view) && isLossless(text) && hasBlocks(text)) {
-    const { content } = schema.nodeFromJSON(parseMarkdown(text));
-    slice = new Slice(content, 0, 0);
-  } else slice = literalSlice(view, text);
+  const doc = shift || inCell(view) ? undefined : converted(schema, text);
+  const slice = doc ? new Slice(doc.content, 0, 0) : literalSlice(view, text);
   view.dispatch(view.state.tr.replaceSelection(slice).scrollIntoView());
   return true;
 }

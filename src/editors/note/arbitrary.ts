@@ -37,6 +37,18 @@ export const WORDS = [
   ...['iv.', 'D.', '[[x]]', '[^1]', '[!note]', '[r]: https://a.io', '</body>', '<head>', '<tr>'],
   ...['<?php', '<!DOCTYPE html>', '<![CDATA[', '<br>', '<!-- c -->', 'http://a.io', 'www.a.io'],
   ...['a@b.io', 'https://x.io/~me', 'https://x.io/_next/a', 'https://x.io/Foo_(bar)'],
+  ...[
+    '\u2028',
+    '\u2029',
+    '€',
+    '✅',
+    '★★',
+    '、',
+    '\\(x\\)',
+    '\\.',
+    'H~2~O',
+    '![a ![b](c) [d](e)](f)',
+  ],
 ];
 
 export const HREFS = [

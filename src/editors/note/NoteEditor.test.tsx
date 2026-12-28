@@ -4,13 +4,24 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { flushOpenEditor } from '../../app/autosave';
 import type * as Db from '../../db';
+import type * as Markdown from './markdown';
 import { createItem, getItem, type Item } from '../../db';
 import { TopBarSlot } from '../../ui/topBarSlot';
+import { canOpen } from './markdown';
 import NoteEditor from './NoteEditor';
 import { exportItem } from '../../files/actions';
+import { toast } from '../../ui/toast';
 
 const save = vi.hoisted(() => vi.fn());
 const saveFile = vi.hoisted(() => vi.fn());
+vi.mock('./markdown', async (importOriginal) => {
+  const actual = await importOriginal<typeof Markdown>();
+  return { ...actual, canOpen: vi.fn(actual.canOpen) };
+});
+vi.mock('../../ui/toast', async (importOriginal) => ({
+  ...(await importOriginal<object>()),
+  toast: vi.fn(),
+}));
 vi.mock('../../platform', async (importOriginal) => ({
   ...(await importOriginal<object>()),
   saveFile,
@@ -103,6 +114,46 @@ describe('NoteEditor', () => {
     await flushOpenEditor(item.id);
     expect(save).not.toHaveBeenCalled();
     expect(document.activeElement).not.toBe(box());
+  });
+
+  it('does not take text from elsewhere for an edit, however it is written', async () => {
+    const { item, rerender } = await open('First');
+    rerender(view({ ...item, content: '* second\n' }));
+
+    await waitFor(() => expect(box().textContent).toBe('second'));
+    await flushOpenEditor(item.id);
+    expect(save).not.toHaveBeenCalled();
+  });
+
+  it('pastes Markdown as plain text while Shift is held', async () => {
+    await open('');
+    const paste = () =>
+      fireEvent.paste(box(), {
+        clipboardData: { getData: (type: string) => (type === 'text/plain' ? '# Title' : '') },
+      });
+
+    fireEvent.keyDown(box(), { key: 'Shift', shiftKey: true });
+    paste();
+    expect(box().querySelector('h1')).toBeNull();
+    expect(box().textContent).toBe('# Title');
+
+    fireEvent.keyUp(box(), { key: 'Shift', shiftKey: false });
+    act(() => {
+      rich().commands.selectAll();
+    });
+    paste();
+    expect(box().querySelector('h1')?.textContent).toBe('Title');
+  });
+
+  it('stays in Markdown when a switch cannot be made', async () => {
+    const content = '<div>kept</div>';
+    await open(content);
+    vi.mocked(canOpen).mockReturnValueOnce(false);
+
+    fireEvent.click(toggle());
+    fireEvent.click(screen.getByRole('button', { name: 'Switch', hidden: true }));
+    expect(source().value).toBe(content);
+    expect(toast).toHaveBeenCalledWith('This note is too complex for the rich view.');
   });
 
   it('switches to Markdown when the new text cannot be shown in full', async () => {

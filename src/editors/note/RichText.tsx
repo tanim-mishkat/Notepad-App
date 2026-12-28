@@ -3,9 +3,11 @@ import type { EditorView } from '@tiptap/pm/view';
 import { EditorContent, useEditor } from '@tiptap/react';
 import { useEffect, useRef, useState } from 'react';
 import { noteExtensions } from './extensions';
-import { isLossless, parseMarkdown, serializeDocument } from './markdown';
+import { isLossless } from './markdown';
 import { fitCell, pasteMarkdown, trackShift } from './paste';
+import { readDocument } from './read';
 import Toolbar from './Toolbar';
+import { writeDocument } from './write';
 import './note.css';
 
 const EXTENSIONS = [...noteExtensions, Placeholder.configure({ placeholder: 'Write' })];
@@ -54,7 +56,7 @@ interface Props {
 }
 
 export default function RichText({ text, onChange, onUnsupported, autoFocus, keyboard }: Props) {
-  const [initial] = useState(() => parseMarkdown(text));
+  const [initial] = useState(() => readDocument(text));
 
   const editor = useEditor({
     extensions: EXTENSIONS,
@@ -65,7 +67,7 @@ export default function RichText({ text, onChange, onUnsupported, autoFocus, key
     enablePasteRules: false,
     shouldRerenderOnTransaction: false,
     onUpdate: ({ editor }) => {
-      const markdown = serializeDocument(editor.state.doc);
+      const markdown = writeDocument(editor.state.doc);
       // Undone back to what was opened, the note returns to the text as it was.
       const next = markdown === opened.current.markdown ? opened.current.text : markdown;
       // Plugins also change the document, without changing what it says.
@@ -76,7 +78,7 @@ export default function RichText({ text, onChange, onUnsupported, autoFocus, key
   });
 
   // Also fills the block cache, so the first keystroke is as quick as the rest.
-  const [first] = useState(() => ({ text, markdown: serializeDocument(editor.state.doc) }));
+  const [first] = useState(() => ({ text, markdown: writeDocument(editor.state.doc) }));
   /** The text as it arrived, and the same document written as Markdown. */
   const opened = useRef(first);
   /** The text the autosave holds. */
@@ -88,9 +90,9 @@ export default function RichText({ text, onChange, onUnsupported, autoFocus, key
     held.current = text;
     if (!isLossless(text)) return onUnsupported();
     const { from, to } = editor.state.selection;
-    const doc = parseMarkdown(text);
+    const doc = readDocument(text);
     editor.chain().setMeta('addToHistory', false).setContent(doc, { emitUpdate: false }).run();
-    opened.current = { text, markdown: serializeDocument(editor.state.doc) };
+    opened.current = { text, markdown: writeDocument(editor.state.doc) };
     const end = editor.state.doc.content.size;
     editor.commands.setTextSelection({ from: Math.min(from, end), to: Math.min(to, end) });
   }, [editor, text, onUnsupported]);
