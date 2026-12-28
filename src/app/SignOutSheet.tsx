@@ -1,7 +1,7 @@
 import { useLiveQuery } from 'dexie-react-hooks';
 import { LogOut, Trash2 } from 'lucide-react';
 import { useState } from 'react';
-import { countNotInCloud } from '../db';
+import { countDrafts, countNotInCloud } from '../db';
 import Confirm from '../files/Confirm';
 import { toastError } from '../files/errors';
 import ActionList from '../ui/ActionList';
@@ -21,7 +21,9 @@ function Content({ start, onClose }: ContentProps) {
   const [view, setView] = useState<SignOutStart | 'erase'>(start);
   const [busy, setBusy] = useState(false);
   const once = useSingleFlight();
-  const unsaved = useLiveQuery(countNotInCloud);
+  const notInCloud = useLiveQuery(countNotInCloud);
+  // Drafts are kept outside the database, and erasing drops them too.
+  const unsaved = notInCloud === undefined ? undefined : notInCloud + countDrafts();
 
   const run = (fallback: string, task: (sync: Awaited<ReturnType<typeof loadSync>>) => unknown) =>
     once(async () => {

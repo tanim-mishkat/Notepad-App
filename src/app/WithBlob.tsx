@@ -1,12 +1,12 @@
 import { useEffect, useState, type ReactNode } from 'react';
-import { getBlob, type Item } from '../db';
+import { getBlob, MAX_UPLOAD_BYTES, type Item } from '../db';
 import { isSyncConfigured } from '../sync/config';
 import { useSyncStatus } from '../sync/status';
 import Button from '../ui/Button';
-import { fetchBlob, fetchProblem } from './syncControl';
+import { fetchBlob, fetchProblem, TOO_LARGE_ELSEWHERE } from './syncControl';
 
 type State =
-  | { status: 'loading' | 'downloading' }
+  | { status: 'loading' | 'downloading' | 'elsewhere' }
   | { status: 'failed'; message: string }
   | { status: 'ready'; blob: Blob | undefined };
 
@@ -27,6 +27,7 @@ export default function WithBlob({ item: { id, size }, children }: Props) {
     void (async () => {
       let blob = await getBlob(id).catch(() => undefined);
       if (!blob && size > 0 && isSyncConfigured) {
+        if (size > MAX_UPLOAD_BYTES) return show({ status: 'elsewhere' });
         show({ status: 'downloading' });
         try {
           blob = await fetchBlob(id);
@@ -54,7 +55,11 @@ export default function WithBlob({ item: { id, size }, children }: Props) {
   return (
     <div className="flex flex-1 flex-col items-center justify-center gap-4 p-4 text-center">
       <p role="status" className="text-sm text-text-2">
-        {state.status === 'failed' ? state.message : 'Downloading…'}
+        {state.status === 'failed'
+          ? state.message
+          : state.status === 'elsewhere'
+            ? TOO_LARGE_ELSEWHERE
+            : 'Downloading…'}
       </p>
       {state.status === 'failed' && (
         <Button
