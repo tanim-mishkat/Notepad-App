@@ -22,7 +22,16 @@ function brands(bytes: Uint8Array): string[] {
   return found;
 }
 
-const XML_PROLOG = /^(?:\s+|<\?[\s\S]*?\?>|<!--[\s\S]*?-->|<!DOCTYPE(?:[^>[]|\[[^\]]*\])*>)/i;
+// Each part can match in one way only, so a failed match costs no backtracking.
+const QUOTED = `"[^"]*"|'[^']*'`;
+const COMMENT = String.raw`<!--[^-]*(?:-(?!->)[^-]*)*-->`;
+const INSTRUCTION = String.raw`<\?[^?]*(?:\?(?!>)[^?]*)*\?>`;
+/** A run of characters, taken whole or not at all. */
+const run = (set: string) => `${set}+(?!${set})`;
+// A `]` or `>` inside quotes or a comment ends nothing.
+const SUBSET = String.raw`\[(?:${run(`[^\\]"'<]`)}|${QUOTED}|${COMMENT}|${INSTRUCTION}|<(?!!--|\?))*\]`;
+const DOCTYPE = String.raw`<!DOCTYPE(?:${run(`[^>["']`)}|${QUOTED}|${SUBSET})*>`;
+const XML_PROLOG = new RegExp(String.raw`^(?:\s+|${INSTRUCTION}|${COMMENT}|${DOCTYPE})`, 'i');
 
 function isSvg(bytes: Uint8Array): boolean {
   const utf16 = startsWith(bytes, [0xff, 0xfe])

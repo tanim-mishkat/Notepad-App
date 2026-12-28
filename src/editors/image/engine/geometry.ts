@@ -1,4 +1,4 @@
-import { ImageError, type Edits, type Size } from './types';
+import { ImageError, type Edits, type Rect, type Size } from './types';
 
 /** No canvas or decoded image is ever larger: WebKit's limit on current iOS. */
 export const MAX_AREA = 8192 * 8192;
@@ -10,7 +10,7 @@ const isSideways = ({ rotate }: Edits) => rotate === 90 || rotate === 270;
 const isLength = (value: number) => Number.isFinite(value) && value >= 1;
 
 /** The crop in whole pixels, clamped to the image. The whole image without one. */
-export function cropRect(source: Size, crop: Edits['crop']) {
+export function cropRect(source: Size, crop: Edits['crop']): Rect {
   const { width, height } = source;
   if (!isLength(width) || !isLength(height)) throw new ImageError('invalid');
   if (!crop) return { x: 0, y: 0, width, height };
@@ -53,13 +53,20 @@ export function neededScale(source: Size, edits: Edits): number {
 /** The largest factor at which the whole image may be decoded. */
 export const maxDecodeScale = ({ width, height }: Size) => Math.sqrt(MAX_AREA / (width * height));
 
+const isCropped = (source: Size, crop: Size) =>
+  crop.width < source.width || crop.height < source.height;
+
+const area = ({ width, height }: Size) => width * height;
+
 /**
  * The factor to decode at. A much smaller result needs only twice its own pixels; a vector
  * image is drawn at whatever the result needs. `shrink` is a further reduction of the result.
  */
 export function decodeScale(source: Size, edits: Edits, vector: boolean, shrink = 1): number {
   const needed = neededScale(source, edits) * shrink;
-  const wanted = vector ? needed : needed < 0.5 ? needed * 2 : 1;
+  // A small picture is cropped from its own pixels: resampling first mixes in the surroundings.
+  const exact = area(source) <= SAFE_AREA && isCropped(source, cropRect(source, edits.crop));
+  const wanted = vector ? needed : needed < 0.5 && !exact ? needed * 2 : 1;
   return Math.min(wanted, maxDecodeScale(source));
 }
 
@@ -67,6 +74,47 @@ export const scaleSize = ({ width, height }: Size, scale: number): Size => ({
   width: Math.max(1, Math.round(width * scale)),
   height: Math.max(1, Math.round(height * scale)),
 });
+
+/** `size` scaled, rounded down where rounding to the nearest would go over `maxArea`. */
+export function sizeWithin(size: Size, scale: number, maxArea: number): Size {
+  const nearest = scaleSize(size, scale);
+  if (area(nearest) <= maxArea) return nearest;
+  const fit = Math.min(scale, Math.sqrt(maxArea / area(size)));
+  const width = Math.min(maxArea, Math.max(1, Math.floor(size.width * fit)));
+  // A width held at 1 leaves less room for the height than the scale does.
+  const height = Math.max(1, Math.min(Math.floor(size.height * fit), Math.floor(maxArea / width)));
+  return { width, height };
+}
+
+/** What to draw from an `<img>`: the crop, no larger than the result needs or `maxArea` allows. */
+export function rasterSize(
+  source: Size,
+  edits: Edits,
+  vector: boolean,
+  shrink: number,
+  maxArea: number,
+): Size {
+  const crop = cropRect(source, edits.crop);
+  const scale = decodeScale(source, edits, vector, shrink);
+  // A crop is drawn at a whole multiple of its size, so its edges land between pixels and take
+  // nothing from outside. A vector image at least as large as the result needs.
+  const whole = vector ? Math.max(1, Math.ceil(neededScale(source, edits) * shrink)) : 1;
+  const exact = isCropped(source, crop) && area(crop) * whole ** 2 <= Math.min(SAFE_AREA, maxArea);
+  return sizeWithin(crop, exact ? whole : scale, maxArea);
+}
+
+/** `crop` in a copy of the image scaled by `x`, `y`: whole pixels, none from outside the crop. */
+export function inwardRect(crop: Rect, x: number, y: number, copy: Size): Rect {
+  const side = (start: number, length: number, factor: number, max: number) => {
+    // The tolerance keeps a whole number that the division left a hair off.
+    const from = Math.max(0, Math.min(max - 1, Math.ceil(start * factor - 1e-6)));
+    const to = Math.min(max, Math.floor((start + length) * factor + 1e-6));
+    return [from, Math.max(1, to - from)];
+  };
+  const [left, width] = side(crop.x, crop.width, x, copy.width);
+  const [top, height] = side(crop.y, crop.height, y, copy.height);
+  return { x: left, y: top, width, height };
+}
 
 /** The `a b c d` of the canvas transform that rotates, then flips. */
 export function orientation({ rotate = 0, flipH, flipV }: Edits): [number, number, number, number] {

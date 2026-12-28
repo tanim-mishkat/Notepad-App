@@ -21,7 +21,7 @@ beforeEach(() => {
 });
 
 describe('image conversions', () => {
-  it.each(['jpg', 'jpeg', 'png', 'webp', 'avif', 'gif', 'bmp', 'svg', 'heic', 'heif'])(
+  it.each(['jpg', 'jpeg', 'jfif', 'png', 'webp', 'avif', 'gif', 'bmp', 'svg', 'heic', 'heif'])(
     'turns %s into every other image format',
     (extension) => {
       const from = formatOf(`a.${extension}`);
@@ -32,6 +32,7 @@ describe('image conversions', () => {
   it.each([
     ['photo.HEIC', 'jpg', 'jpeg', 'photo.jpg'],
     ['shot.jpeg', 'png', 'png', 'shot.png'],
+    ['old.JFIF', 'webp', 'webp', 'old.webp'],
     ['logo.svg', 'webp', 'webp', 'logo.webp'],
     ['a.b.gif', 'avif', 'avif', 'a.b.avif'],
   ])('makes %s into %s', async (name, to, format, result) => {

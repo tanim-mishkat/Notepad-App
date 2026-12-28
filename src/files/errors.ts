@@ -18,6 +18,8 @@ export function isQuotaError(error: unknown): boolean {
 
 export function errorMessage(error: unknown, fallback: string): string {
   if (isQuotaError(error)) return 'Storage is full. Delete some files and try again.';
+  // The image engine words its own errors; matched by name to keep it out of this bundle.
+  if (error instanceof Error && error.name === 'ImageError') return `${error.message}.`;
   return (error instanceof Error && MESSAGES[error.message]) || fallback;
 }
 

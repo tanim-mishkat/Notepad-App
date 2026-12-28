@@ -14,7 +14,7 @@ interface Converter {
 }
 
 const IMAGE_TARGETS = ['jpg', 'png', 'webp', 'avif'] as const;
-// `jpeg` is read as `jpg`, see `ALIASES`.
+// `jpeg` and `jfif` are read as `jpg`, see `ALIASES`.
 const IMAGE_SOURCES = ['jpg', 'png', 'webp', 'avif', 'gif', 'bmp', 'svg', 'heic', 'heif'];
 
 /** Every image into every other image format. */
@@ -52,7 +52,7 @@ const LABELS: Record<Format, string> = {
 };
 
 /** Other spellings of a format the registry knows under one name. */
-const ALIASES: Record<Format, Format> = { markdown: 'md', htm: 'html', jpeg: 'jpg' };
+const ALIASES: Record<Format, Format> = { markdown: 'md', htm: 'html', jpeg: 'jpg', jfif: 'jpg' };
 
 export const formatOf = (name: string): Format => {
   const ext = extOf(name);

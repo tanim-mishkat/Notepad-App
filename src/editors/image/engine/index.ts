@@ -1,11 +1,13 @@
 // The image engine. Everything runs on the device; re-encoding drops all metadata.
 import { bitmapsOrient, load } from './element';
-import { decodeScale, outputSize } from './geometry';
-import { encodesNatively, render } from './render';
+import { outputSize } from './geometry';
+import { encodesNatively, rasterPlan, render } from './render';
 import { isAnimated, sniff, SNIFF_BYTES } from './sniff';
 import {
+  abortError,
   ImageError,
   MIME,
+  throwIfAborted,
   toImageError,
   type Edits,
   type ImageInfo,
@@ -21,7 +23,8 @@ export { outputSize } from './geometry';
 export { ImageError } from './types';
 export type { Edits, ImageErrorCode, ImageInfo, OutFormat, Output, Result } from './types';
 
-const abortError = () => new DOMException('The operation was aborted.', 'AbortError');
+/** A worker that has not started by now is given up on. */
+const READY_TIMEOUT = 10_000;
 
 /** Identifies the file by content and gives it the matching type. */
 async function identify(blob: Blob): Promise<{ format: InFormat; typed: Blob; head: Uint8Array }> {
@@ -62,7 +65,7 @@ export async function supportedOutputs(): Promise<OutFormat[]> {
   return all.filter((_, i) => able[i]);
 }
 
-/** Resolves `null` if no worker could be started here. */
+/** Resolves `null` if no worker could be started here, or given the job. */
 function renderInWorker(job: Job, signal?: AbortSignal): Promise<Result | null> {
   if (typeof Worker === 'undefined' || typeof OffscreenCanvas === 'undefined') {
     return Promise.resolve(null);
@@ -74,29 +77,53 @@ function renderInWorker(job: Job, signal?: AbortSignal): Promise<Result | null> 
   } catch {
     return Promise.resolve(null);
   }
+  // Ends the wait for the worker's lock.
+  const watch = new AbortController();
   let abort: () => void;
+  let timer: ReturnType<typeof setTimeout>;
   return new Promise<Result | null>((resolve, reject) => {
-    let ready = false;
+    let started = false;
     abort = () => reject(abortError());
     signal?.addEventListener('abort', abort);
+    timer = setTimeout(() => resolve(null), READY_TIMEOUT);
     worker.onmessage = ({ data }: MessageEvent<Reply>) => {
-      if (data === 'ready') {
-        ready = true;
-        worker.postMessage(job, job.bitmap ? [job.bitmap] : []);
+      if ('lock' in data) {
+        clearTimeout(timer);
+        try {
+          worker.postMessage(job, job.bitmap ? [job.bitmap] : []);
+        } catch {
+          resolve(null);
+          return;
+        }
+        started = true;
+        // Granted only once the worker is gone, even if it went without a word. A time limit
+        // could not tell that from a long encode.
+        if (data.lock) {
+          navigator.locks
+            ?.request(data.lock, { signal: watch.signal }, () =>
+              reject(new ImageError('too-large')),
+            )
+            .catch(() => {});
+        }
       } else if ('result' in data) {
         resolve(data.result);
       } else {
         reject(new ImageError(data.error));
       }
     };
+    // A reply that cannot be read back: in practice, no memory left for it.
+    worker.onmessageerror = () => reject(new ImageError('too-large'));
     worker.onerror = (event) => {
       event.preventDefault();
       // After the start, only running out of memory ends it this way.
-      if (ready) reject(new ImageError('too-large'));
+      if (started) reject(new ImageError('too-large'));
       else resolve(null);
     };
   }).finally(() => {
+    clearTimeout(timer);
     signal?.removeEventListener('abort', abort);
+    // Before the worker ends and frees the lock.
+    watch.abort();
     worker.terminate();
   });
 }
@@ -111,14 +138,16 @@ async function run(
   if (maxBytes !== undefined && !(maxBytes > 0)) throw new ImageError('invalid');
   if (!(await canEncode(output.format))) throw new ImageError('unsupported');
   const { format, typed } = await identify(blob);
+  throwIfAborted(signal);
   const loaded = await load(typed, format);
   const job: Job = { blob: typed, format, source: loaded.size, edits, output };
-  const rasterize = () => loaded.rasterize(decodeScale(job.source, edits, format === 'svg'));
+  const rasterize = () => {
+    throwIfAborted(signal);
+    const { region, size } = rasterPlan(job);
+    return loaded.rasterize(region, size);
+  };
   const start = async () => {
-    if (signal?.aborted) {
-      job.bitmap?.close();
-      throw abortError();
-    }
+    throwIfAborted(signal);
     return (await renderInWorker(job, signal)) ?? render(job, signal);
   };
   try {
@@ -136,10 +165,16 @@ async function run(
       return await start();
     }
   } finally {
+    // Does nothing to a bitmap handed to a worker.
+    job.bitmap?.close();
     loaded.close();
   }
 }
 
+/** Settles when the last job has: two large images at once can exhaust a phone. */
+let queue = Promise.resolve();
+
+/** Jobs run one after another, in the order asked for. */
 export function processImage(
   blob: Blob,
   edits: Edits,
@@ -148,11 +183,17 @@ export function processImage(
 ): Promise<Result> {
   if (signal?.aborted) return Promise.reject(abortError());
   return new Promise((resolve, reject) => {
-    // Rejects at once; work on this thread stops at its next step.
+    // Rejects at once, waiting or running; work on this thread stops at its next step.
     const abort = () => reject(abortError());
     signal?.addEventListener('abort', abort);
-    run(blob, edits, output, signal)
-      .then(resolve, (error) => reject(toImageError(error)))
-      .finally(() => signal?.removeEventListener('abort', abort));
+    queue = queue.then(async () => {
+      try {
+        if (!signal?.aborted) resolve(await run(blob, edits, output, signal));
+      } catch (error) {
+        reject(toImageError(error));
+      } finally {
+        signal?.removeEventListener('abort', abort);
+      }
+    });
   });
 }

@@ -1,6 +1,17 @@
 // @vitest-environment node
 import { describe, expect, it } from 'vitest';
-import { cropRect, decodeScale, MAX_AREA, orientation, outputSize, svgSize } from './geometry';
+import {
+  cropRect,
+  decodeScale,
+  inwardRect,
+  MAX_AREA,
+  orientation,
+  outputSize,
+  rasterSize,
+  SAFE_AREA,
+  sizeWithin,
+  svgSize,
+} from './geometry';
 import type { Edits } from './types';
 
 const SOURCE = { width: 400, height: 300 };
@@ -109,10 +120,141 @@ describe('decodeScale', () => {
     expect(decodeScale(SOURCE, resize(40, 30), true)).toBeCloseTo(0.1);
   });
 
+  it('crops a small picture from its own pixels', () => {
+    const crop = { x: 1, y: 0, width: 400, height: 300 };
+    expect(decodeScale(SOURCE, { crop, ...resize(40, 30) }, false)).toBe(1);
+    const large = { width: 6000, height: 4000 };
+    expect(decodeScale(large, { crop, ...resize(40, 30) }, false)).toBeLessThan(1);
+  });
+
   it('never goes past the largest area', () => {
     const huge = { width: 20000, height: 20000 };
     const scale = decodeScale(huge, {}, false);
     expect(huge.width * huge.height * scale * scale).toBeCloseTo(MAX_AREA);
+  });
+});
+
+describe('sizeWithin', () => {
+  let seed = 1;
+  const random = (max: number) => 1 + ((seed = (seed * 48271) % 2147483647) % max);
+
+  it.each([SAFE_AREA, MAX_AREA])('stays inside %i pixels, by under a row and a column', (limit) => {
+    const sizes = [
+      [5712, 4284],
+      [8064, 6048],
+      [8160, 6120],
+      [9248, 6936],
+      [8201, 9003],
+      ...Array.from({ length: 20_000 }, (_, i) => {
+        const long = i % 2 ? 20_000 : 200_000;
+        return [random(long), random(long)];
+      }),
+    ];
+    for (const [width, height] of sizes) {
+      if (width * height <= limit) continue;
+      const fitted = sizeWithin({ width, height }, Math.sqrt(limit / (width * height)), limit);
+      expect(fitted.width * fitted.height).toBeLessThanOrEqual(limit);
+      // A side held at one pixel cannot follow the other.
+      if (fitted.width > 1 && fitted.height > 1) {
+        expect((fitted.width + 1) * (fitted.height + 1)).toBeGreaterThan(limit);
+      }
+    }
+  });
+
+  it('keeps a very thin image inside', () => {
+    for (const size of [
+      { width: 1, height: 1e9 },
+      { width: 1e9, height: 1 },
+    ]) {
+      const fitted = sizeWithin(size, Math.sqrt(SAFE_AREA / 1e9), SAFE_AREA);
+      expect(fitted.width * fitted.height).toBeLessThanOrEqual(SAFE_AREA);
+      expect(Math.min(fitted.width, fitted.height)).toBe(1);
+    }
+  });
+
+  it('rounds to the nearest where that fits', () => {
+    expect(sizeWithin({ width: 10, height: 10 }, 0.55, SAFE_AREA)).toEqual({
+      width: 6,
+      height: 6,
+    });
+  });
+});
+
+describe('rasterSize', () => {
+  const large = { width: 8000, height: 6000 };
+  const crop = { x: 10, y: 10, width: 800, height: 600 };
+  const resize = { width: 80, height: 60 };
+
+  it('draws a small crop 1:1', () => {
+    expect(rasterSize(large, { crop, resize }, false, 1, MAX_AREA)).toEqual({
+      width: 800,
+      height: 600,
+    });
+  });
+
+  it('draws the whole image at twice a small result', () => {
+    expect(rasterSize(large, { resize }, false, 1, MAX_AREA)).toEqual({ width: 160, height: 120 });
+  });
+
+  it('draws a vector crop at a whole multiple, enough for the result', () => {
+    expect(rasterSize(large, { crop, resize }, true, 1, MAX_AREA)).toEqual({
+      width: 800,
+      height: 600,
+    });
+    const up = { width: 2000, height: 1500 };
+    expect(rasterSize(large, { crop, resize: up }, true, 1, MAX_AREA)).toEqual({
+      width: 2400,
+      height: 1800,
+    });
+  });
+
+  it('draws a whole vector image at the size of the result', () => {
+    expect(rasterSize(large, { resize }, true, 1, MAX_AREA)).toEqual(resize);
+  });
+
+  it('draws a crop too large for that at the size of the result', () => {
+    const wide = { x: 0, y: 0, width: 5000, height: 4000 };
+    const half = { width: 2500, height: 2000 };
+    expect(rasterSize(large, { crop: wide, resize: half }, true, 1, SAFE_AREA)).toEqual(half);
+  });
+
+  it('stays inside the area it is given', () => {
+    const size = rasterSize(large, {}, false, 1, SAFE_AREA);
+    expect(size.width * size.height).toBeLessThanOrEqual(SAFE_AREA);
+  });
+});
+
+describe('inwardRect', () => {
+  const crop = { x: 1001, y: 1001, width: 1000, height: 1000 };
+
+  it('keeps whole pixels as they are', () => {
+    expect(inwardRect(crop, 1, 1, { width: 3000, height: 3000 })).toEqual(crop);
+    const tenth = { x: 10, y: 20, width: 30, height: 40 };
+    expect(inwardRect(tenth, 0.1, 0.1, { width: 100, height: 100 })).toEqual({
+      x: 1,
+      y: 2,
+      width: 3,
+      height: 4,
+    });
+  });
+
+  it('takes no pixel that reaches outside the crop', () => {
+    expect(inwardRect(crop, 0.2, 0.2, { width: 1200, height: 800 })).toEqual({
+      x: 201,
+      y: 201,
+      width: 199,
+      height: 199,
+    });
+  });
+
+  it('keeps one pixel of a crop smaller than that, inside the copy', () => {
+    const last = { x: 3999, y: 0, width: 1, height: 1 };
+    expect(inwardRect(last, 0.1, 0.1, { width: 400, height: 300 })).toEqual({
+      x: 399,
+      y: 0,
+      width: 1,
+      height: 1,
+    });
   });
 });
 

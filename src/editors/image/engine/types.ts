@@ -6,6 +6,11 @@ export interface Size {
   height: number;
 }
 
+export interface Rect extends Size {
+  x: number;
+  y: number;
+}
+
 export interface Edits {
   crop?: { x: number; y: number; width: number; height: number }; // source pixels, after EXIF orientation
   rotate?: 0 | 90 | 180 | 270; // clockwise, applied after crop
@@ -43,7 +48,7 @@ export interface Job {
   source: Size;
   edits: Edits;
   output: Output;
-  /** Already decoded on the main thread, where the worker cannot do it. */
+  /** The cropped part, already decoded on the main thread where the worker cannot do it. */
   bitmap?: ImageBitmap;
 }
 
@@ -62,6 +67,8 @@ const MESSAGES = {
   unsupported: 'Image format not supported on this device',
   unreadable: 'Could not read this image',
   'too-large': 'Image too large for this device',
+  // Another format can hold it.
+  'format-limit': 'Image too large for this format',
   invalid: 'Invalid image size',
 };
 
@@ -76,6 +83,13 @@ export class ImageError extends Error {
     this.name = 'ImageError';
     this.code = code;
   }
+}
+
+export const abortError = () => new DOMException('The operation was aborted.', 'AbortError');
+
+/** `signal.throwIfAborted()`, which Safari has only from 15.4. */
+export function throwIfAborted(signal?: AbortSignal) {
+  if (signal?.aborted) throw abortError();
 }
 
 export const toImageError = (error: unknown) =>

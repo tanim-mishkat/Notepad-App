@@ -57,6 +57,23 @@ describe('sniff', () => {
     expect(sniff(bytes(utf16))).toBe('svg');
   });
 
+  it.each([
+    ['a ] inside an entity', '<!DOCTYPE svg [<!ENTITY a "x]y">]>'],
+    ['brackets inside a comment', '<!DOCTYPE svg [<!-- it\'s [a] > --> <!ENTITY a "b">]>'],
+    ['a > inside an identifier', '<!DOCTYPE svg SYSTEM "a>b.dtd">'],
+    ['a > and [ in a comment', '<!-- a > [ -->\n<?pi ] > ?>'],
+    ['a long comment', `<!--${'- ] > '.repeat(8000)}-->`],
+  ])('finds an SVG after %s', (_, prolog) => {
+    expect(sniff(new TextEncoder().encode(`${prolog}<svg>`))).toBe('svg');
+  });
+
+  it('gives up quickly on a prolog that never ends', () => {
+    for (const piece of ['[', '<!DOCTYPE [', '<!DOCTYPE "', '<!-- -', '<? ?', '<!DOCTYPE a ']) {
+      expect(sniff(bytes('<!DOCTYPE [', piece.repeat(65536 / piece.length)))).toBeNull();
+      expect(sniff(bytes(piece.repeat(65536 / piece.length)))).toBeNull();
+    }
+  });
+
   it('takes nothing else for an SVG', () => {
     expect(sniff(bytes('<html><svg></svg></html>'))).toBeNull();
     expect(sniff(bytes('<svgx>'))).toBeNull();

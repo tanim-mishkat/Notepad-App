@@ -1,14 +1,14 @@
 // Main thread only: what needs an <img>. It reads a size without decoding the pixels, is the
 // only way to draw an SVG, and applies EXIF orientation where `createImageBitmap` cannot.
 import { decodeText } from '../../../db/text';
-import { scaleSize, svgSize } from './geometry';
+import { svgSize } from './geometry';
 import { createSurface, release } from './render';
-import { ImageError, type InFormat, type Size } from './types';
+import { ImageError, type InFormat, type Rect, type Size } from './types';
 
 export interface Loaded {
   size: Size;
-  /** A bitmap of the whole image at `scale`. */
-  rasterize: (scale: number) => Promise<ImageBitmap>;
+  /** A bitmap of `region` of the image, drawn at `target` size. */
+  rasterize: (region: Rect, target: Size) => Promise<ImageBitmap>;
   close: () => void;
 }
 
@@ -51,11 +51,14 @@ export async function load(blob: Blob, format: InFormat): Promise<Loaded> {
     });
     const size = svg?.size ?? { width: image.naturalWidth, height: image.naturalHeight };
     if (!size.width || !size.height) throw new Error('empty');
-    const rasterize = async (scale: number) => {
-      const target = scaleSize(size, scale);
+    const rasterize = async (region: Rect, target: Size) => {
       const surface = createSurface(target);
       try {
-        surface.ctx.drawImage(image, 0, 0, target.width, target.height);
+        const x = target.width / region.width;
+        const y = target.height / region.height;
+        // The whole image, placed so that only the region lands on the canvas.
+        const { width, height } = size;
+        surface.ctx.drawImage(image, -region.x * x, -region.y * y, width * x, height * y);
         return await createImageBitmap(surface.canvas);
       } finally {
         release(surface);

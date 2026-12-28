@@ -1,5 +1,6 @@
 import { useLiveQuery } from 'dexie-react-hooks';
-import { acceptFor, listByKind } from '../db';
+import { lazy, Suspense, useState } from 'react';
+import { acceptFor, listByKind, type Item } from '../db';
 import type { WorkKind } from '../db/types';
 import { pickAndImport } from '../files/actions';
 import FileRow from '../files/FileRow';
@@ -9,22 +10,27 @@ import EmptyState from '../ui/EmptyState';
 import TopBar from '../ui/TopBar';
 import { KINDS, type KindAction } from './kinds';
 
+// The image engine loads with the first batch, not with this list.
+const BatchSheet = lazy(() => import('../editors/image/BatchSheet'));
+
 export default function KindScreen({ kind }: { kind: WorkKind }) {
   const { label, actions, empty } = KINDS[kind];
   const items = useLiveQuery(() => listByKind(kind), [kind]);
   const newItem = useNewItem();
   const openWhenReady = useOpenWhenReady();
+  const [batch, setBatch] = useState<{ open: boolean; items: Item[] }>({ open: false, items: [] });
 
   const run: Record<KindAction, { label: string; onClick: () => void }> = {
     new: { label: 'New', onClick: () => newItem({ kind }) },
     open: {
       label: 'Open',
-      // Several files stay in the list; a single one opens.
+      // A single file opens. Several stay in the list; images can be converted together.
       onClick: () =>
         openWhenReady(
-          pickAndImport(acceptFor(kind)).then((created) =>
-            created.length === 1 ? created[0] : undefined,
-          ),
+          pickAndImport(acceptFor(kind)).then((created) => {
+            if (created.length === 1) return created[0];
+            if (kind === 'image' && created.length) setBatch({ open: true, items: created });
+          }),
         ),
     },
   };
@@ -50,6 +56,15 @@ export default function KindScreen({ kind }: { kind: WorkKind }) {
           <FileRow key={item.id} item={item} />
         ))}
       </ul>
+      {batch.items.length > 0 && (
+        <Suspense fallback={null}>
+          <BatchSheet
+            open={batch.open}
+            items={batch.items}
+            onClose={() => setBatch((state) => ({ ...state, open: false }))}
+          />
+        </Suspense>
+      )}
     </div>
   );
 }

@@ -2,6 +2,7 @@ import 'fake-indexeddb/auto';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createItem, getItem, listChildren, type Item } from '../db';
+import { ImageError } from '../editors/image/engine/types';
 import { useToast } from '../ui/toast';
 import ItemSheet from './ItemSheet';
 import { openSheet, useItemSheet } from './sheetStore';
@@ -15,7 +16,7 @@ vi.mock('../convert/registry', async (importOriginal) => ({
 }));
 vi.mock('../platform', () => platform);
 
-const TARGETS: Record<string, string[]> = { md: ['pdf', 'docx'], docx: ['md'] };
+const TARGETS: Record<string, string[]> = { md: ['pdf', 'docx'], docx: ['md'], heic: ['jpg'] };
 
 beforeAll(() => {
   HTMLDialogElement.prototype.showModal ??= function (this: HTMLDialogElement) {
@@ -88,6 +89,20 @@ describe('Export', () => {
 
     await waitFor(() =>
       expect(useToast.getState().current?.message).toBe('Could not export this file.'),
+    );
+    expect(platform.saveFile).not.toHaveBeenCalled();
+  });
+
+  it('says what the image engine said when it is the one that failed', async () => {
+    registry.convert.mockRejectedValue(new ImageError('unsupported'));
+    menu(await createItem({ kind: 'image', name: 'scan.heic', blob: new Blob(['x']) }));
+    press('Export');
+    press('JPEG');
+
+    await waitFor(() =>
+      expect(useToast.getState().current?.message).toBe(
+        'Image format not supported on this device.',
+      ),
     );
     expect(platform.saveFile).not.toHaveBeenCalled();
   });
