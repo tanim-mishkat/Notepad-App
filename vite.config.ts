@@ -39,6 +39,10 @@ export default defineConfig({
       },
     }),
   ],
+  // The image worker loads its encoders on demand, which needs an ES module worker.
+  worker: { format: 'es' },
+  // Pre-bundling in dev would lose the path each codec takes to its .wasm file.
+  optimizeDeps: { exclude: ['@jsquash/avif', '@jsquash/webp'] },
   test: {
     environment: 'jsdom',
     // The randomized tests are slow when every file runs at once, more so on CI.
