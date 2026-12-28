@@ -18,6 +18,7 @@ import { withSyncLock } from './lock';
 import { createRemote, type Remote } from './remote';
 import {
   DEVICE_FULL,
+  FILES_WAITING,
   ITEM_FAILED,
   OTHER_ACCOUNT,
   SESSION_LOST,
@@ -53,13 +54,23 @@ export function startSync(): () => void {
     timer = setTimeout(() => void run(), ms);
   }
 
-  function showResult({ unfinished, deviceFull, itemFailed }: SyncReport) {
+  function showResult({ unfinished, deviceFull, itemFailed, retryAt }: SyncReport) {
+    // Lost while files were on their way, which does not end a run.
+    if (!navigator.onLine) {
+      setSyncStatus({ state: 'offline' });
+      return;
+    }
     if (unfinished) {
       schedule(CHANGE_DELAY_MS);
       return;
     }
     const error = deviceFull ? DEVICE_FULL : itemFailed ? ITEM_FAILED : null;
-    setSyncStatus({ state: error ? 'error' : 'synced', error, lastSyncedAt: Date.now() });
+    setSyncStatus({
+      state: error ? 'error' : 'synced',
+      error: error ?? (retryAt === null ? null : FILES_WAITING),
+      lastSyncedAt: Date.now(),
+    });
+    if (retryAt !== null) schedule(Math.max(retryAt - Date.now(), CHANGE_DELAY_MS));
   }
 
   async function run() {
@@ -87,13 +98,14 @@ export function startSync(): () => void {
   }
 
   function watchChanges(): Subscription {
-    let seen = '';
-    return liveQuery(pendingChanges).subscribe(({ count, latest }) => {
-      setSyncStatus({ pending: count });
-      const changes = `${count}:${latest}`;
+    let seen = { count: 0, latest: 0 };
+    return liveQuery(pendingChanges).subscribe((now) => {
+      setSyncStatus({ pending: now.count });
+      // Not for items that have just been synced, which would interrupt the files after them.
+      const isEdited = now.count > seen.count || now.latest > seen.latest;
       // After a failure the retry timer decides.
-      if (count && changes !== seen && !failures) schedule(CHANGE_DELAY_MS);
-      seen = changes;
+      if (isEdited && !failures) schedule(CHANGE_DELAY_MS);
+      seen = now;
     });
   }
 
@@ -178,6 +190,7 @@ export function startSync(): () => void {
   connect = connectTo;
   retryNow = () => {
     failures = 0;
+    active?.engine.forgetFailures();
     wake();
   };
   // First, before the client removes the result from the address.

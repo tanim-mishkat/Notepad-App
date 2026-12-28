@@ -27,9 +27,14 @@ const LIST_PAGE = 500;
 const BATCH_ROWS = 100;
 const BATCH_BYTES = 1_000_000;
 const PUSH_ROUNDS = 3;
+const PULL_ROUNDS = 4;
 const DOWNLOADS = 3;
 const OVERLAP_MS = 30_000;
 const RETRY_LATER_MS = 30 * 60_000;
+const FIRST_TRANSFER_RETRY_MS = 10_000;
+const MAX_TRANSFER_RETRY_MS = 5 * 60_000;
+const EXCHANGE_RETRY_MS = 5_000;
+const COMPARE_BYTES = 1_000_000;
 const FIRST_ID = '00000000-0000-0000-0000-000000000000';
 
 /** What a finished run could not do. */
@@ -40,11 +45,15 @@ export interface SyncReport {
   deviceFull: boolean;
   /** Items kept changing on the server while they were pushed: run again. */
   unfinished: boolean;
+  /** When to run again for files that failed to transfer; null if there are none. */
+  retryAt: number | null;
 }
 
 export interface SyncEngine {
   /** Exchanges everything. Calls made during a run share one follow-up run. */
   sync(): Promise<SyncReport>;
+  /** Lets the next run try everything again that would otherwise wait its turn. */
+  forgetFailures(): void;
   /** Ends the current run at once, with its requests, and refuses new ones. */
   stop(): void;
 }
@@ -56,8 +65,12 @@ const rewind = ({ updatedAt }: Cursor): Cursor => ({
 });
 
 /**
- * Other devices may see any batch before the next one, and move an item out of a folder that
- * is missing or trashed. So folders go up before their contents, and into the trash after.
+ * Other devices may see any batch before the next one, and they move an item to the root when its
+ * folder is missing or trashed. That makes two orders necessary:
+ * - a new or restored folder goes up before its contents;
+ * - a trashed or deleted folder goes after its contents, which may have been moved out of it.
+ * Files that wait for an upload stay out of this. If the server has them, their row is in here,
+ * still with the old file. If not, no other device can see them in the wrong place.
  */
 function pushOrder(rows: DirtyRow[]): DirtyRow[] {
   const waiting = new Map(rows.map((row) => [row.id, row]));
@@ -117,16 +130,73 @@ function createFailures() {
       const failure = failures.get(id);
       return failure?.version === version && Date.now() < failure.until;
     },
+    clear: () => failures.clear(),
   };
+}
+
+/** Transfers cut off by the network: each waits longer after every failure. */
+function createRetries() {
+  const retries = new Map<string, { failures: number; at: number }>();
+  return {
+    add(key: string): number {
+      const failures = (retries.get(key)?.failures ?? 0) + 1;
+      const wait = Math.min(FIRST_TRANSFER_RETRY_MS * 2 ** (failures - 1), MAX_TRANSFER_RETRY_MS);
+      const at = Date.now() + wait;
+      retries.set(key, { failures, at });
+      return at;
+    },
+    /** When to try again, if that is still to come. */
+    pending(key: string): number | undefined {
+      const at = retries.get(key)?.at;
+      return at !== undefined && Date.now() < at ? at : undefined;
+    },
+    remove: (key: string) => void retries.delete(key),
+    clear: () => retries.clear(),
+  };
+}
+
+/** Bytes an earlier run uploaded for this very version, without getting to push the row. */
+function uploadedPath({ sent, blobPath, editedAt }: ItemRow): string | null {
+  const isUnused = !!sent?.blobPath && sent.blobPath !== (blobPath ?? null);
+  return isUnused && sent.editedAt === editedAt ? sent.blobPath : null;
+}
+
+const needsUpload = (row: ItemRow) =>
+  row.deletedAt === null &&
+  row.blobDirty === 1 &&
+  row.size <= MAX_UPLOAD_BYTES &&
+  uploadedPath(row) === null;
+
+/** The path to push with a row as it is. */
+function currentPath(row: ItemRow): string | null {
+  if (row.deletedAt !== null) return null;
+  // Better no file on other devices than the previous one under the new size.
+  if (row.blobDirty && row.size > MAX_UPLOAD_BYTES) return null;
+  return uploadedPath(row) ?? row.blobPath ?? null;
+}
+
+async function isSameFile(a: Blob, b: Blob | undefined): Promise<boolean> {
+  if (a.size !== b?.size) return false;
+  for (let at = 0; at < a.size; at += COMPARE_BYTES) {
+    const parts = [a, b].map((blob) => blob.slice(at, at + COMPARE_BYTES).arrayBuffer());
+    const [left, right] = (await Promise.all(parts)).map((part) => new Uint8Array(part));
+    if (left.some((byte, i) => byte !== right[i])) return false;
+  }
+  return true;
 }
 
 export function createSyncEngine(remote: Remote, userId: string, listPage = LIST_PAGE): SyncEngine {
   let running: Promise<SyncReport> | null = null;
   let followUp: Promise<SyncReport> | null = null;
+  // Set by `sync()` during a run, for edits that must not wait until its files are through.
+  let isRequested = false;
+  let wake = () => {};
+  let turn: Promise<unknown> = Promise.resolve();
   let deviceFullUntil = 0;
   const refusedItems = createFailures();
   const refusedFiles = createFailures();
   const missingFiles = createFailures();
+  const retries = createRetries();
   const stopping = new AbortController();
 
   function assertRunning() {
@@ -182,43 +252,34 @@ export function createSyncEngine(remote: Remote, userId: string, listPage = LIST
       await markMissing(batch.filter((id) => !found.has(id)));
     }
 
+    // Rows are fetched after they are listed, so one may already be in a folder too new for that
+    // list. Only when a list has nothing new is a missing folder really missing.
+    for (let round = 0; round < PULL_ROUNDS; round++) {
+      if (await pullChanges()) continue;
+      await untilStopped(assertSession());
+      await rerootStranded();
+      return;
+    }
+    // Others are busy editing: the next run gets to it.
+  }
+
+  /** Applies what is listed as changed. False if there was nothing new. */
+  async function pullChanges(): Promise<boolean> {
     const stored = await getMeta<Cursor>('cursor');
     let cursor = stored ? rewind(stored) : null;
+    let hasNew = false;
     let isLast = false;
     while (!isLast) {
       const from = cursor;
       const page = await ask(() => remote.listChanges(from, listPage));
-      for (const batch of toBatches(await findNew(page.changes))) {
-        await apply(await ask(() => remote.fetch(batch)));
-      }
+      const changes = await findNew(page.changes);
+      for (const batch of toBatches(changes)) await apply(await ask(() => remote.fetch(batch)));
+      if (changes.length) hasNew = true;
       cursor = page.cursor;
       if (page.changes.length) await setMeta('cursor', cursor);
       isLast = page.changes.length < listPage;
     }
-    // Not before: a folder may be on a later page than its contents.
-    await untilStopped(assertSession());
-    await rerootStranded();
-  }
-
-  /** The storage path to push with the row, after uploading its new bytes if it has any. */
-  async function uploadBytes(row: ItemRow): Promise<string | null> {
-    if (row.deletedAt !== null) return null;
-    const current = row.blobPath ?? null;
-    if (!row.blobDirty) return current;
-    // Better no file on other devices than the previous one under the new size.
-    if (row.size > MAX_UPLOAD_BYTES) return null;
-
-    // An earlier run uploaded these bytes but could not push the row.
-    const { sent } = row;
-    if (sent?.blobPath && sent.blobPath !== current && sent.editedAt === row.editedAt) {
-      return sent.blobPath;
-    }
-    const bytes = await getBlob(row.id);
-    if (!bytes) return current;
-    const path = `${userId}/${row.id}/${crypto.randomUUID()}`;
-    await ask(() => remote.upload(path, bytes));
-    await recordSent([toPush(row, path)]);
-    return path;
+    return hasNew;
   }
 
   /** Returns the ids of rows that have changed on the server meanwhile. */
@@ -253,8 +314,8 @@ export function createSyncEngine(remote: Remote, userId: string, listPage = LIST
     return rejected;
   }
 
-  /** Pushes all local changes, except items the server refused lately. */
-  async function push(report: SyncReport): Promise<string[]> {
+  /** Pushes all changes that need no upload, except items the server refused lately. */
+  async function pushRows(report: SyncReport): Promise<string[]> {
     const rejected: string[] = [];
     let batch: { row: ItemRow; item: PushItem }[] = [];
     let bytes = 0;
@@ -264,26 +325,130 @@ export function createSyncEngine(remote: Remote, userId: string, listPage = LIST
       bytes = 0;
     };
 
-    for (const { id } of pushOrder(await listDirty())) {
+    for (const { id, parentKey } of pushOrder(await listDirty())) {
       const row = await getRow(id);
-      if (!row) continue;
+      // Moved since the order was made: that edit brings on a run of its own.
+      if (!row || row.parentKey !== parentKey) continue;
+      // A new file goes with its bytes; one the cloud has can be renamed or moved before that.
+      const isKnown = row.dirty === 1 && row.rev != null && !!row.blobPath;
+      if (needsUpload(row) && !isKnown) continue;
       if (refusedItems.has(id, row.editedAt)) {
         report.itemFailed = true;
         continue;
       }
-      try {
-        batch.push({ row, item: toPush(row, await uploadBytes(row)) });
-      } catch (error) {
-        if (!(error instanceof FileError)) throw error;
-        refusedItems.add(id, row.editedAt);
-        report.itemFailed = true;
-        continue;
-      }
+      batch.push({ row, item: toPush(row, currentPath(row)) });
       bytes += row.content?.length ?? 0;
       if (batch.length === BATCH_ROWS || bytes >= BATCH_BYTES) await flush();
     }
     await flush();
     return rejected;
+  }
+
+  /** Everything but file bytes, in both directions. */
+  async function exchange(report: SyncReport) {
+    await pull();
+    for (let round = 0; round < PUSH_ROUNDS; round++) {
+      const rejected = await pushRows(report);
+      if (!rejected.length) return;
+      await pull(rejected);
+    }
+    report.unfinished = true;
+  }
+
+  /** Only one of these at a time works on the rows, while transfers go on beside them. */
+  function inTurn<T>(task: () => Promise<T>): Promise<T> {
+    const result = turn.then(task);
+    turn = result.catch(() => undefined);
+    return result;
+  }
+
+  function waitToRetry(at: number, report: SyncReport) {
+    report.retryAt = Math.min(report.retryAt ?? Infinity, at);
+  }
+
+  /**
+   * Uploads or downloads one file. A failure only concerns this file: undefined, and it is tried
+   * again later. Only a stop or a lost session ends the run.
+   */
+  async function transfer<T>(
+    key: string,
+    request: () => Promise<T>,
+    report: SyncReport,
+    onRefused: () => void,
+  ): Promise<T | undefined> {
+    try {
+      const result = await ask(request);
+      retries.remove(key);
+      return result;
+    } catch (error) {
+      assertRunning();
+      if (error instanceof Error && error.message === SESSION_LOST) throw error;
+      if (error instanceof FileError) {
+        onRefused();
+        report.itemFailed = true;
+      } else {
+        waitToRetry(retries.add(key), report);
+      }
+      return undefined;
+    }
+  }
+
+  /** Uploads a file and pushes its row. False if it was not its turn. */
+  async function uploadFile(id: string, report: SyncReport): Promise<boolean> {
+    const row = await getRow(id);
+    if (!row || !needsUpload(row)) return false;
+    if (refusedItems.has(id, row.editedAt) || refusedFiles.has(id, row.editedAt)) {
+      report.itemFailed = true;
+      return false;
+    }
+    const retryAt = retries.pending(id);
+    if (retryAt !== undefined) {
+      waitToRetry(retryAt, report);
+      return false;
+    }
+
+    const bytes = await getBlob(id);
+    if (!bytes) return false;
+    const path = `${userId}/${id}/${crypto.randomUUID()}`;
+    const send = () => remote.upload(path, bytes).then(() => true);
+    const isSent = await transfer(id, send, report, () => refusedFiles.add(id, row.editedAt));
+    if (isSent) await inTurn(() => pushUploaded(row, bytes, path, report));
+    return true;
+  }
+
+  async function pushUploaded(before: ItemRow, bytes: Blob, path: string, report: SyncReport) {
+    const { id } = before;
+    // The item may have been edited meanwhile, here or elsewhere.
+    const row = await getRow(id);
+    const isCurrent =
+      row &&
+      needsUpload(row) &&
+      (row.editedAt === before.editedAt || (await isSameFile(bytes, await getBlob(id))));
+    if (!isCurrent) {
+      report.unfinished = true;
+      return discard([path]);
+    }
+    const item = toPush(row, path);
+    await recordSent([item]);
+
+    // Moved into a folder the server does not know as it is now: they go up together, in order.
+    const folder = row.parentId ? await getRow(row.parentId) : undefined;
+    if (folder?.dirty && !refusedItems.has(folder.id, folder.editedAt)) {
+      report.unfinished = true;
+      return;
+    }
+    const rejected = await pushBatch([{ row, item }], report);
+    if (!rejected.length) return;
+    await pull(rejected);
+    report.unfinished = true;
+  }
+
+  async function upload(report: SyncReport) {
+    const files = (await listDirty()).filter((row) => row.blobDirty && row.deletedAt === null);
+    for (const { id } of files.sort((a, b) => a.size - b.size)) {
+      // Gives way after each file, so that a new one need not wait for all the others.
+      if ((await uploadFile(id, report)) && followUp) return;
+    }
   }
 
   async function download(report: SyncReport) {
@@ -297,15 +462,16 @@ export function createSyncEngine(remote: Remote, userId: string, listPage = LIST
         if (refusedFiles.has(id, blobPath)) report.itemFailed = true;
         if (refusedFiles.has(id, blobPath) || missingFiles.has(id, blobPath)) continue;
 
-        let blob: Blob | null;
-        try {
-          blob = await ask(() => remote.download(blobPath));
-        } catch (error) {
-          if (!(error instanceof FileError)) throw error;
-          refusedFiles.add(id, blobPath);
-          report.itemFailed = true;
+        const retryAt = retries.pending(blobPath);
+        if (retryAt !== undefined) {
+          waitToRetry(retryAt, report);
           continue;
         }
+        const request = () => remote.download(blobPath);
+        const blob = await transfer(blobPath, request, report, () =>
+          refusedFiles.add(id, blobPath),
+        );
+        if (blob === undefined) continue;
         if (!blob) {
           // Expected when the item has changed since; the next pull has the new path.
           missingFiles.add(id, blobPath);
@@ -329,16 +495,50 @@ export function createSyncEngine(remote: Remote, userId: string, listPage = LIST
     assertRunning();
     if ((await getMeta<string>('owner')) !== userId) throw new Error(OTHER_ACCOUNT);
 
-    const report: SyncReport = { itemFailed: false, deviceFull: false, unfinished: false };
-    await pull();
-    let rejected: string[] = [];
-    for (let round = 0; round < PUSH_ROUNDS; round++) {
-      rejected = await push(report);
-      if (!rejected.length) break;
-      await pull(rejected);
+    const report: SyncReport = {
+      itemFailed: false,
+      deviceFull: false,
+      unfinished: false,
+      retryAt: null,
+    };
+    isRequested = false;
+    await inTurn(() => exchange(report));
+
+    let isDone = false;
+    const transfers = upload(report)
+      .then(() => download(report))
+      .finally(() => {
+        isDone = true;
+        wake();
+      });
+    // Handled below, where the loop may get to it late.
+    transfers.catch(() => undefined);
+
+    // A large file can take many minutes, which new edits must not wait for.
+    let failure: { error: unknown } | null = null;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const request = () => {
+      isRequested = true;
+      wake();
+    };
+    while (!isDone) {
+      if (!isRequested) {
+        await new Promise<void>((resolve) => (wake = resolve));
+        continue;
+      }
+      isRequested = false;
+      clearTimeout(timer);
+      try {
+        await inTurn(() => exchange(report));
+        failure = null;
+      } catch (error) {
+        failure = { error };
+        timer = setTimeout(request, EXCHANGE_RETRY_MS);
+      }
     }
-    report.unfinished = rejected.length > 0;
-    await download(report);
+    clearTimeout(timer);
+    await transfers;
+    if (failure) throw failure.error;
     return report;
   }
 
@@ -349,6 +549,8 @@ export function createSyncEngine(remote: Remote, userId: string, listPage = LIST
       });
       return running;
     }
+    isRequested = true;
+    wake();
     followUp ??= running
       .catch(() => undefined)
       .then(() => {
@@ -360,6 +562,9 @@ export function createSyncEngine(remote: Remote, userId: string, listPage = LIST
 
   return {
     sync,
+    forgetFailures() {
+      for (const waiting of [refusedItems, refusedFiles, missingFiles, retries]) waiting.clear();
+    },
     stop() {
       stopping.abort();
       remote.close();

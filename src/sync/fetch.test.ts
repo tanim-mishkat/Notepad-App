@@ -1,10 +1,26 @@
 // @vitest-environment node
-import { afterEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { createFetch } from './fetch';
 
+beforeEach(() => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+});
+
 afterEach(() => {
+  vi.useRealTimers();
   vi.unstubAllGlobals();
 });
+
+/** The outcome of a request once `ms` have passed. */
+async function within<T>(ms: number, request: Promise<T>): Promise<T> {
+  let settled = false;
+  const done = () => (settled = true);
+  // Handled before the clock moves on.
+  request.then(done, done);
+  await vi.advanceTimersByTimeAsync(ms);
+  if (!settled) throw new Error('still waiting');
+  return request;
+}
 
 /** The network: `respond` gets the signal, which rejects the request when aborted. */
 function stubFetch(respond: (signal: AbortSignal) => Promise<Response>) {
@@ -51,28 +67,31 @@ it('passes the response on', async () => {
 
 it('gives up on a server that does not answer', async () => {
   stubFetch(hang);
-  await expect(createFetch(undefined, 20)('http://x')).rejects.toThrow('aborted');
+  const send = createFetch(undefined, 1000);
+  await expect(within(999, send('http://x'))).rejects.toThrow('still waiting');
+  await expect(within(1000, send('http://x'))).rejects.toThrow('aborted');
 });
 
 it('allows more time for a large upload', async () => {
   stubFetch(async () => {
-    await wait(60);
+    await wait(3000);
     return new Response('ok');
   });
   const form = new FormData();
-  form.append('file', new Blob([new Uint8Array(20_000)]));
-  const send = createFetch(undefined, 20);
-  expect((await send('http://x', { body: form })).ok).toBe(true);
-  await expect(send('http://x', { body: 'small' })).rejects.toThrow('aborted');
+  form.append('file', new Blob([new Uint8Array(200_000)]));
+  const send = createFetch(undefined, 1000);
+  expect((await within(3000, send('http://x', { body: form }))).ok).toBe(true);
+  await expect(within(3000, send('http://x', { body: 'small' }))).rejects.toThrow('aborted');
 });
 
 it('lets a slow download go on, but not a stalled one', async () => {
-  stubFetch(async (signal) => new Response(body(signal, 6, 20, true)));
-  const response = await createFetch(undefined, 70)('http://x');
+  const send = createFetch(undefined, 1000);
+  stubFetch(async (signal) => new Response(body(signal, 6, 900, true)));
+  const response = await within(9000, send('http://x'));
   expect(await response.text()).toBe('xxxxxx');
 
-  stubFetch(async (signal) => new Response(body(signal, 2, 5, false)));
-  await expect(createFetch(undefined, 70)('http://x')).rejects.toThrow('aborted');
+  stubFetch(async (signal) => new Response(body(signal, 2, 100, false)));
+  await expect(within(9000, send('http://x'))).rejects.toThrow('aborted');
 });
 
 it('ends requests when stopped, and starts no new ones', async () => {

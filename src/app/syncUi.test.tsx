@@ -2,7 +2,7 @@ import 'fake-indexeddb/auto';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { createItem, db, draftKey, getItem, MAX_UPLOAD_BYTES, writeDraft } from '../db';
-import { OTHER_ACCOUNT, useSyncStatus } from '../sync/status';
+import { FILES_WAITING, OTHER_ACCOUNT, useSyncStatus } from '../sync/status';
 import { duplicate, exportItem } from '../files/actions';
 import FileRow from '../files/FileRow';
 import Toaster from '../ui/Toaster';
@@ -178,6 +178,13 @@ it('offers to erase and switch when the device holds another account', async () 
   fireEvent.click(button('Erase and switch'));
   await confirmErase();
   await waitFor(() => expect(sync.eraseAndSwitch).toHaveBeenCalled());
+});
+
+it('says when only some files are still waiting to transfer', () => {
+  useSyncStatus.setState({ ...signedIn, state: 'synced', error: FILES_WAITING });
+  render(<Settings />);
+  expect(screen.getByText('Some files are waiting for a better connection.')).toBeDefined();
+  expect(screen.queryByRole('button', { name: 'Try again' })).toBeNull();
 });
 
 it('counts what would be lost before erasing on sign out', async () => {

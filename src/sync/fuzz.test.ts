@@ -125,21 +125,30 @@ async function simulate(seed: number) {
     localOnly.add(value);
   }
 
+  /** The bytes of a file that is not on this device. */
+  function findElsewhere({ id, blobPath, size }: ItemRow): Blob | undefined {
+    if (blobPath) return server.files.get(blobPath);
+    if (size <= MAX_UPLOAD_BYTES) return undefined;
+    return devices.flatMap(({ blobs }) => blobs).find((row) => row.id === id)?.blob;
+  }
+
   async function remove(action: () => Promise<void>) {
     const gone = await db.transaction('rw', db.items, db.blobs, async () => {
       const all = await db.items.toArray();
       const items = all.filter((item) => item.deletedAt === null && item.kind !== 'folder');
       const before = [];
-      for (const item of items) before.push({ id: item.id, value: await read(item) });
+      for (const item of items) before.push({ item, value: await read(item) });
       await action();
       const after = await db.items.bulkGet(items.map((item) => item.id));
       return before.filter((_, i) => after[i]!.deletedAt !== null);
     });
-    for (const { id, value } of gone) {
-      if (value === null) deletedUnseen.add(id);
-      else written.delete(await toText(value));
+    for (const { item, value } of gone) {
+      if (value === null) deletedUnseen.add(item.id);
+      // It may be a conflict copy, whose value was written to another item.
+      const lost = value ?? findElsewhere(item);
+      if (lost !== undefined) written.delete(await toText(lost));
     }
-    say(`delete ${gone.map(({ id }) => id.slice(0, 4))}`);
+    say(`delete ${gone.map(({ item }) => item.id.slice(0, 4))}`);
   }
 
   async function act() {
@@ -191,8 +200,20 @@ async function simulate(seed: number) {
     overBadNetwork(() => real.listChanges(cursor, limit), 0.05, 0.05);
   remote.fetch = (ids) => overBadNetwork(() => real.fetch(ids), 0.05, 0.05);
   remote.push = (items, user) => overBadNetwork(() => real.push(items, user), 0.12, 0.2);
-  remote.upload = (path, blob) => overBadNetwork(() => real.upload(path, blob), 0.08, 0.05);
-  remote.download = (path) => overBadNetwork(() => real.download(path), 0.15, 0);
+  // Transfers take a while, and an edit during one asks for another run.
+  let engine = createSyncEngine(remote, 'user-1', PAGE);
+  let nextRun: Promise<unknown> | undefined;
+  async function takingLong<T>(request: () => Promise<T>) {
+    if (isFlaky && chance(0.4)) {
+      await act();
+      nextRun = engine.sync().catch(() => undefined);
+      await new Promise((resolve) => setTimeout(resolve, chance(0.5) ? 0 : 15));
+    }
+    return request();
+  }
+  remote.upload = (path, blob) =>
+    overBadNetwork(() => takingLong(() => real.upload(path, blob)), 0.08, 0.05);
+  remote.download = (path) => overBadNetwork(() => takingLong(() => real.download(path)), 0.15, 0);
   remote.remove = async (paths) => {
     for (const item of server.rows.values()) {
       if (paths.includes(item.blobPath!)) problems.push(`removed a file in use: ${item.id}`);
@@ -231,12 +252,17 @@ async function simulate(seed: number) {
     for (let edits = Math.floor(random() * 4); edits > 0; edits--) await act();
     if (chance(0.7)) {
       say('sync');
-      await createSyncEngine(remote, 'user-1', PAGE)
-        .sync()
-        .catch((error: Error) => {
-          if (error.message !== 'net') throw error;
-          say('failed');
-        });
+      engine = createSyncEngine(remote, 'user-1', PAGE);
+      await engine.sync().catch((error: Error) => {
+        if (error.message !== 'net') throw error;
+        say('failed');
+      });
+      // One may ask for the next.
+      while (nextRun) {
+        const run = nextRun;
+        nextRun = undefined;
+        await run;
+      }
     }
     await save();
   }

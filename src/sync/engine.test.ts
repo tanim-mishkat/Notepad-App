@@ -189,13 +189,31 @@ describe('edits during a push', () => {
     await engine.sync();
     expect(remoteRow(a.id).content).toBe('one');
     expect(await row(a.id)).toMatchObject({ content: 'two', dirty: 1, rev: 1 });
-    expect(await row(f.id)).toMatchObject({ dirty: 1, blobDirty: 1, rev: 1 });
+    // The file had not been read by then.
+    expect(await remoteText(f.id)).toBe('two');
 
     await engine.sync();
     expect(remoteRow(a.id).content).toBe('two');
     expect(await remoteText(f.id)).toBe('two');
     expect(server.files.size).toBe(1);
     expect(await db.items.count()).toBe(2);
+    await allClean();
+  });
+
+  it('keeps a file replaced while its row is being pushed, for the next run', async () => {
+    const f = await pdf('f.pdf', 'one');
+    const { push } = server.remote;
+    vi.spyOn(server.remote, 'push').mockImplementationOnce(async (items, user) => {
+      const results = await push(items, user);
+      await putBlob(f.id, new Blob(['two']));
+      return results;
+    });
+    await engine.sync();
+    expect(await remoteText(f.id)).toBe('one');
+    expect(await row(f.id)).toMatchObject({ dirty: 1, blobDirty: 1, rev: 1 });
+    await engine.sync();
+    expect(await remoteText(f.id)).toBe('two');
+    expect(server.files.size).toBe(1);
     await allClean();
   });
 
@@ -469,11 +487,12 @@ describe('files', () => {
     server.files.set('p', new Blob(['bytes']));
     server.add({ id: 'f', kind: 'pdf', name: 'f.pdf', blobPath: 'p', size: 5 });
     const download = vi.spyOn(server.remote, 'download').mockRejectedValueOnce(new Error('down'));
-    await expect(engine.sync()).rejects.toThrow('down');
+    expect((await engine.sync()).retryAt).toBeGreaterThan(clock);
     expect(await row('f')).toMatchObject({ needsBlob: 1, name: 'f.pdf' });
     await expect(duplicateItem('f')).rejects.toThrow('File not downloaded yet');
 
     download.mockResolvedValueOnce(null);
+    clock += HOUR;
     await engine.sync();
     expect((await row('f')).needsBlob).toBe(1);
 
@@ -551,11 +570,15 @@ describe('failures', () => {
       a = await note('a', 'one');
       f = await pdf('f.pdf', 'one');
       const { push } = server.remote;
-      vi.spyOn(server.remote, 'push').mockImplementationOnce(async (items, user) => {
-        await push(items, user);
-        return offline();
-      });
-      await expect(engine.sync()).rejects.toThrow('offline');
+      // First the note, then the file.
+      for (const id of [a.id, f.id]) {
+        vi.spyOn(server.remote, 'push').mockImplementationOnce(async (items, user) => {
+          expect(items.map((item) => item.id)).toEqual([id]);
+          await push(items, user);
+          return offline();
+        });
+        await expect(engine.sync()).rejects.toThrow('offline');
+      }
     });
 
     it('recognises its own push', async () => {
@@ -641,19 +664,21 @@ describe('stopping and sessions', () => {
   const hang = () => new Promise<never>(() => undefined);
 
   it('sends nothing more once stopped during an upload', async () => {
-    await note('diary', 'private');
-    await pdf('f.pdf', 'bytes');
+    const f = await pdf('f.pdf', 'bytes');
     const push = vi.spyOn(server.remote, 'push');
     const close = vi.spyOn(server.remote, 'close');
     const { upload } = server.remote;
     vi.spyOn(server.remote, 'upload').mockImplementation(async (path, blob) => {
       await upload(path, blob);
+      await note('diary', 'private');
+      void engine.sync().catch(() => undefined);
       engine.stop();
     });
     await expect(engine.sync()).rejects.toThrow('Sync stopped');
     await expect(engine.sync()).rejects.toThrow('Sync stopped');
     expect(push).not.toHaveBeenCalled();
     expect(close).toHaveBeenCalled();
+    expect((await row(f.id)).rev).toBeUndefined();
     expect(await listDirty()).toHaveLength(2);
   });
 
@@ -952,6 +977,58 @@ describe('pulling', () => {
     expect(remoteRow('n').deletedAt).toBeNull();
   });
 
+  it('leaves a note in a folder created elsewhere between listing and fetching it', async () => {
+    server.add({ id: 'x', name: 'x', content: 'a' });
+    await engine.sync();
+    server.edit('x', { content: 'ab', editedAt: 5 });
+    const { fetch } = server.remote;
+    vi.spyOn(server.remote, 'fetch').mockImplementationOnce(async (ids) => {
+      server.add({ id: 'new', kind: 'folder', name: 'New' });
+      server.edit('x', { parentId: 'new', editedAt: 6 });
+      return fetch(ids);
+    });
+    await engine.sync();
+    await engine.sync();
+    expect(remoteRow('x').parentId).toBe('new');
+    expect((await row('x')).parentId).toBe('new');
+    expect(await names('new')).toEqual(['x']);
+  });
+
+  it('finishes while others keep editing, leaving folders for a quieter run', async () => {
+    server.add({ id: 'lost', name: 'lost', parentId: 'nowhere' });
+    const { listChanges } = server.remote;
+    const list = vi.spyOn(server.remote, 'listChanges').mockImplementation(async (...args) => {
+      server.add({ id: `n${clock}` });
+      return listChanges(...args);
+    });
+    await engine.sync();
+    expect(list.mock.calls.length).toBeLessThan(10);
+    expect((await row('lost')).parentId).toBe('nowhere');
+    list.mockRestore();
+    await engine.sync();
+    expect((await row('lost')).parentId).toBeNull();
+  });
+
+  it('reads no notes when idle', async () => {
+    const dir = await folder('dir');
+    for (let i = 0; i < 40; i++) await note(`n${i}`, 'text', i % 2 ? dir.id : null);
+    await engine.sync();
+    await engine.sync();
+    let read = 0;
+    const count = (item: Item) => {
+      if (item.content) read++;
+      return item;
+    };
+    db.items.hook('reading', count);
+    try {
+      await engine.sync();
+      await moveItems([], null);
+      expect(read).toBe(0);
+    } finally {
+      db.items.hook('reading').unsubscribe(count);
+    }
+  });
+
   it('fetches large notes in small batches', async () => {
     for (let i = 0; i < 6; i++) server.add({ id: `n${i}`, size: 400_000 });
     const fetch = vi.spyOn(server.remote, 'fetch');
@@ -1156,5 +1233,295 @@ describe('leftovers', () => {
     expect(await getBlob(f.id)).toBeUndefined();
     expect(upload).not.toHaveBeenCalled();
     await expect(duplicateItem(f.id)).rejects.toThrow('File not downloaded yet');
+  });
+
+  it('comes to rest when two devices hold different files that are too big', async () => {
+    const f = await pdf('f.pdf', 'base');
+    await db.items.update(f.id, { size: MAX_UPLOAD_BYTES + 9 });
+    const save = async () => ({
+      items: await db.items.toArray(),
+      blobs: await db.blobs.toArray(),
+      meta: await db.meta.toArray(),
+    });
+    const load = async (device: Awaited<ReturnType<typeof save>>) => {
+      await clearLocalData();
+      await db.items.bulkPut(device.items);
+      await db.blobs.bulkPut(device.blobs);
+      await db.meta.bulkPut(device.meta);
+    };
+    await engine.sync();
+    const base = await save();
+    const devices = [];
+    for (const [i, body] of ['big A', 'big B'].entries()) {
+      await load(base);
+      await putBlob(f.id, new Blob([body]));
+      await db.items.update(f.id, { size: MAX_UPLOAD_BYTES + 1 + i });
+      devices.push(await save());
+    }
+
+    const revs: number[] = [];
+    for (let round = 0; round < 5; round++) {
+      for (const [i, body] of ['big A', 'big B'].entries()) {
+        await load(devices[i]);
+        await engine.sync();
+        devices[i] = await save();
+        expect(await text(f.id)).toBe(body);
+        expect(await db.items.count()).toBe(1);
+      }
+      revs.push(remoteRow(f.id).rev);
+    }
+    expect(new Set(revs.slice(1)).size).toBe(1);
+  });
+});
+
+describe('transfers on a bad connection', () => {
+  const failed = () => Promise.reject(new TypeError('Failed to fetch'));
+
+  /** Holds uploads back until `end` is called. */
+  function slowUpload() {
+    let end = () => {};
+    const ended = new Promise<void>((resolve) => (end = resolve));
+    const { upload } = server.remote;
+    const spy = vi.spyOn(server.remote, 'upload').mockImplementation(async (path, blob) => {
+      await ended;
+      return upload(path, blob);
+    });
+    const started = () => vi.waitFor(() => expect(spy).toHaveBeenCalled());
+    return { spy, started, end };
+  }
+
+  it('syncs everything else when one upload keeps failing', async () => {
+    const bad = await pdf('bad.pdf', 'x');
+    for (let i = 0; i < 20; i++) await note(`n${i}`, 'x');
+    const good = await pdf('good.pdf', 'longer');
+    const { upload } = server.remote;
+    vi.spyOn(server.remote, 'upload').mockImplementation((path, blob) =>
+      path.includes(bad.id) ? failed() : upload(path, blob),
+    );
+    const report = await engine.sync();
+    expect(report).toMatchObject({ itemFailed: false, unfinished: false });
+    expect(report.retryAt).toBeGreaterThan(clock);
+    expect(server.rows.size).toBe(21);
+    expect(await remoteText(good.id)).toBe('longer');
+    expect((await listDirty()).map((item) => item.id)).toEqual([bad.id]);
+  });
+
+  it('waits longer after each failure, up to a limit, and forgets it on request', async () => {
+    await pdf('f.pdf', 'x');
+    const upload = vi.spyOn(server.remote, 'upload').mockImplementation(failed);
+    const waits: number[] = [];
+    for (let i = 0; i < 8; i++) {
+      const { retryAt } = await engine.sync();
+      waits.push(Math.round((retryAt! - clock) / 1000));
+      expect(upload).toHaveBeenCalledTimes(i + 1);
+      // Too early.
+      expect((await engine.sync()).retryAt).toBe(retryAt);
+      expect(upload).toHaveBeenCalledTimes(i + 1);
+      clock = retryAt!;
+    }
+    expect(waits).toEqual([10, 20, 40, 80, 160, 300, 300, 300]);
+
+    await engine.sync();
+    engine.forgetFailures();
+    upload.mockRestore();
+    expect((await engine.sync()).retryAt).toBeNull();
+    await allClean();
+  });
+
+  it('syncs edits both ways during a long upload', async () => {
+    const f = await pdf('f.pdf', 'bytes');
+    const a = await note('a', 'one');
+    const { spy, started, end } = slowUpload();
+    const run = engine.sync();
+    await started();
+    let next: Promise<unknown> | undefined;
+    for (const content of ['two', 'three']) {
+      await updateItem(a.id, { content });
+      server.add({ id: content, name: content });
+      next = engine.sync();
+      await vi.waitFor(() => expect(remoteRow(a.id).content).toBe(content));
+      await vi.waitFor(async () => expect(await getItem(content)).toBeDefined());
+    }
+    expect(server.rows.has(f.id)).toBe(false);
+    end();
+    await run;
+    expect(await remoteText(f.id)).toBe('bytes');
+    await next;
+    expect(spy).toHaveBeenCalledTimes(1);
+    await allClean();
+  });
+
+  it('uploads a new small file before the large ones that were waiting', async () => {
+    for (const body of ['first', 'second one', 'the third one']) await pdf(body, body);
+    const order: string[] = [];
+    const { upload } = server.remote;
+    let next: Promise<unknown> | undefined;
+    vi.spyOn(server.remote, 'upload').mockImplementation(async (path, blob) => {
+      order.push(await blob.text());
+      if (!next) {
+        await pdf('new', 'new');
+        next = engine.sync();
+      }
+      return upload(path, blob);
+    });
+    await engine.sync();
+    await next;
+    expect(order).toEqual(['first', 'new', 'second one', 'the third one']);
+    await allClean();
+  });
+
+  it('syncs edits during a long download', async () => {
+    server.files.set('p', new Blob(['x']));
+    server.add({ id: 'f', kind: 'pdf', blobPath: 'p', size: 1 });
+    let end = () => {};
+    const ended = new Promise<void>((resolve) => (end = resolve));
+    const { download } = server.remote;
+    const spy = vi.spyOn(server.remote, 'download').mockImplementation(async (path) => {
+      await ended;
+      return download(path);
+    });
+    const run = engine.sync();
+    await vi.waitFor(() => expect(spy).toHaveBeenCalled());
+    const a = await note('a', 'new');
+    const next = engine.sync();
+    await vi.waitFor(() => expect(remoteRow(a.id)?.content).toBe('new'));
+    end();
+    await Promise.all([run, next]);
+    expect(await text('f')).toBe('x');
+  });
+
+  it('syncs an edit when a download fails, and gets the other files', async () => {
+    for (const path of ['bad', 'good']) {
+      server.files.set(path, new Blob([path]));
+      server.add({ id: path, kind: 'pdf', blobPath: path, size: 1 });
+    }
+    const { download } = server.remote;
+    vi.spyOn(server.remote, 'download').mockImplementation((path) =>
+      path === 'bad' ? failed() : download(path),
+    );
+    const a = await note('a', 'one');
+    expect((await engine.sync()).retryAt).not.toBeNull();
+    expect(await text('good')).toBe('good');
+    await updateItem(a.id, { content: 'two' });
+    await engine.sync();
+    expect(remoteRow(a.id).content).toBe('two');
+  });
+
+  it('uploads once when the item is renamed meanwhile, and again when it is replaced', async () => {
+    const f = await pdf('f.pdf', 'one');
+    const first = slowUpload();
+    let run = engine.sync();
+    await first.started();
+    await updateItem(f.id, { name: 'renamed.pdf' });
+    first.end();
+    await run;
+    expect(remoteRow(f.id).name).toBe('renamed.pdf');
+    await allClean();
+    expect(first.spy).toHaveBeenCalledTimes(1);
+    first.spy.mockRestore();
+
+    await putBlob(f.id, new Blob(['two']));
+    const second = slowUpload();
+    run = engine.sync();
+    await second.started();
+    await putBlob(f.id, new Blob(['new']));
+    second.end();
+    expect(await run).toMatchObject({ unfinished: true });
+    expect(await remoteText(f.id)).toBe('one');
+    await engine.sync();
+    expect(await remoteText(f.id)).toBe('new');
+    expect(server.files.size).toBe(1);
+    await allClean();
+  });
+
+  it('keeps an edit made elsewhere during a long upload', async () => {
+    const f = await pdf('f.pdf', 'one');
+    await engine.sync();
+    await putBlob(f.id, new Blob(['two']));
+    const { started, end } = slowUpload();
+    const run = engine.sync();
+    await started();
+    server.edit(f.id, { name: 'theirs.pdf', editedAt: LATER });
+    end();
+    await run;
+    await engine.sync();
+    expect(remoteRow(f.id).name).toBe('theirs.pdf');
+    expect(await remoteText(f.id)).toBe('two');
+    expect(await db.items.count()).toBe(1);
+    expect(server.files.size).toBe(1);
+    await allClean();
+  });
+
+  describe('order', () => {
+    /** Every state another device could see: live items are in folders that are live too. */
+    function watchFolders() {
+      const { push } = server.remote;
+      const order: string[] = [];
+      vi.spyOn(server.remote, 'push').mockImplementation(async (items, user) => {
+        const results = [];
+        // One by one: the server is free to split a batch.
+        for (const item of items) {
+          results.push(...(await push([item], user)));
+          order.push(remoteRow(item.id).name);
+          for (const { name, parentId, trashedAt, deletedAt } of server.rows.values()) {
+            if (parentId === null || trashedAt !== null || deletedAt !== null) continue;
+            const parent = server.rows.get(parentId);
+            const isLive = parent?.trashedAt === null && parent.deletedAt === null;
+            if (!isLive) throw new Error(`${name} has no folder after ${order}`);
+          }
+        }
+        return results;
+      });
+      return order;
+    }
+
+    it('sends a folder before a file in it, and a move out of a folder before its end', async () => {
+      const old = await folder('old');
+      const moved = await pdf('moved.pdf', 'one');
+      const gone = await note('gone', 'x', old.id);
+      await moveItems([moved.id], old.id);
+      await engine.sync();
+      const order = watchFolders();
+
+      // The file has new bytes that cannot be uploaded, and must not hold up the rest.
+      await putBlob(moved.id, new Blob(['two']));
+      await moveItems([moved.id], null);
+      await trashItems([old.id]);
+      const dir = await folder('dir');
+      const inner = await folder('inner', dir.id);
+      const added = await pdf('added.pdf', 'x');
+      await moveItems([added.id], inner.id);
+      const upload = vi.spyOn(server.remote, 'upload').mockImplementation(failed);
+      await engine.sync();
+      expect([...order].sort()).toEqual(['dir', 'gone', 'inner', 'moved.pdf', 'old']);
+      expect(order.indexOf('moved.pdf')).toBeLessThan(order.indexOf('old'));
+      expect(order.indexOf('gone')).toBeLessThan(order.indexOf('old'));
+      expect(remoteRow(gone.id).trashedAt).not.toBeNull();
+      expect(remoteRow(moved.id).parentId).toBeNull();
+      expect(await remoteText(moved.id)).toBe('one');
+
+      upload.mockRestore();
+      clock += HOUR;
+      await engine.sync();
+      expect(await remoteText(moved.id)).toBe('two');
+      expect(remoteRow(added.id).parentId).toBe(inner.id);
+      await allClean();
+    });
+
+    it('sends a folder first that a file is moved into while it uploads', async () => {
+      const f = await pdf('f.pdf', 'x');
+      const order = watchFolders();
+      const { spy, started, end } = slowUpload();
+      const run = engine.sync();
+      await started();
+      const dir = await folder('dir');
+      await moveItems([f.id], dir.id);
+      end();
+      expect(await run).toMatchObject({ unfinished: true });
+      await engine.sync();
+      expect(order).toEqual(['dir', 'f.pdf']);
+      expect(spy).toHaveBeenCalledTimes(1);
+      await allClean();
+    });
   });
 });

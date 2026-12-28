@@ -153,6 +153,80 @@ it('goes on at normal pace when only one item is refused', async () => {
   await vi.waitFor(() => expect(server.rows.get(good.id)!.content).toBe('two'), { timeout: 4000 });
 }, 10_000);
 
+describe('files that fail on the network', () => {
+  const failed = () => Promise.reject(new TypeError('Failed to fetch'));
+
+  it.each(['upload', 'download'] as const)('do not slow down edits (%s)', async (direction) => {
+    const note = await createItem({ kind: 'note', content: 'one' });
+    if (direction === 'upload') {
+      await createItem({ kind: 'pdf', name: 'f.pdf', blob: new Blob(['x']) });
+    } else {
+      server.add({ id: 'f', kind: 'pdf', blobPath: 'p', size: 5 });
+    }
+    const transfer = vi.spyOn(server.remote, direction).mockImplementation(failed);
+    signIn('a');
+    await until('synced');
+    expect(status().error).toBe('files-waiting');
+
+    // Many failures later, an edit still takes no longer than usual.
+    for (let i = 0; i < 6; i++) {
+      syncNow();
+      await vi.waitFor(() => expect(transfer).toHaveBeenCalledTimes(i + 2));
+      await until('synced');
+    }
+    await updateItem(note.id, { content: 'two' });
+    await vi.waitFor(() => expect(server.rows.get(note.id)!.content).toBe('two'), {
+      timeout: 4000,
+    });
+    await until('synced');
+    expect(status().error).toBe('files-waiting');
+    await vi.waitFor(() => expect(status().pending).toBe(direction === 'upload' ? 1 : 0));
+
+    transfer.mockRestore();
+    server.files.set('p', new Blob(['x']));
+    syncNow();
+    await vi.waitFor(() => expect(status()).toMatchObject({ state: 'synced', error: null }));
+  });
+
+  it('do not hide that the device went offline', async () => {
+    await createItem({ kind: 'pdf', name: 'f.pdf', blob: new Blob(['x']) });
+    const upload = vi.spyOn(server.remote, 'upload').mockImplementation(async () => {
+      setOnline(false);
+      return failed();
+    });
+    signIn('a');
+    await vi.waitFor(() => expect(upload).toHaveBeenCalled());
+    await pause(50);
+    expect(status().state).toBe('offline');
+  });
+
+  it('are tried again by themselves', async () => {
+    const note = await createItem({ kind: 'pdf', name: 'f.pdf', blob: new Blob(['x']) });
+    vi.spyOn(server.remote, 'upload').mockImplementationOnce(failed);
+    const timeouts = vi.spyOn(globalThis, 'setTimeout');
+    signIn('a');
+    await until('synced');
+    const retry = timeouts.mock.calls.findLast(([, ms]) => ms! > 5_000 && ms! <= 10_000);
+    vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 10_000);
+    (retry![0] as () => void)();
+    await vi.waitFor(() => expect(server.rows.has(note.id)).toBe(true));
+  });
+});
+
+it('does not run again because items were synced', async () => {
+  const note = await createItem({ kind: 'note', content: 'one' });
+  signIn('a');
+  // One more run follows, for what was there when it began to watch.
+  await pause(2_300);
+  await until('synced');
+  await updateItem(note.id, { content: 'two' });
+  await vi.waitFor(() => expect(server.rows.get(note.id)!.content).toBe('two'), { timeout: 4000 });
+  await until('synced');
+  const list = vi.spyOn(server.remote, 'listChanges');
+  await pause(2_300);
+  expect(list).not.toHaveBeenCalled();
+}, 12_000);
+
 it('runs again when a row kept changing, instead of claiming to be done', async () => {
   const note = await createItem({ kind: 'note', name: 'n' });
   signIn('a');

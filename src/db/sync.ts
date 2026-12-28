@@ -19,7 +19,10 @@ export type RemoteItem = Omit<Item, 'dirty' | 'blobDirty'> & {
 export type OutgoingItem = Omit<RemoteItem, 'rev'>;
 
 /** The parts of an unsynced row needed to plan a push, without its content. */
-export type DirtyRow = Pick<ItemRow, 'id' | 'parentKey' | 'trashedAt' | 'deletedAt'>;
+export type DirtyRow = Pick<
+  ItemRow,
+  'id' | 'parentKey' | 'trashedAt' | 'deletedAt' | 'blobDirty' | 'size'
+>;
 
 export interface ApplyResult {
   applied: number;
@@ -63,8 +66,8 @@ export async function listDirty(): Promise<DirtyRow[]> {
   const rows: DirtyRow[] = [];
   // One at a time, so the text of all notes is never in memory together.
   for (const unsynced of [isDirty(), hasUnsentFile()]) {
-    await unsynced.each(({ id, parentKey, trashedAt, deletedAt }) => {
-      rows.push({ id, parentKey, trashedAt, deletedAt });
+    await unsynced.each(({ id, parentKey, trashedAt, deletedAt, blobDirty, size }) => {
+      rows.push({ id, parentKey, trashedAt, deletedAt, blobDirty, size });
     });
   }
   return rows;
@@ -288,9 +291,9 @@ function mergeFile(
   const unchanged = remote.blobPath === (local.blobPath ?? null);
   if (unchanged || (remote.blobPath === null && !isElsewhere(remote))) {
     const file = { ...fileFields(local), blobPath: remote.blobPath };
-    // Too big to upload, but the server must still learn that its file was replaced.
-    const isUntold =
-      local.size > MAX_UPLOAD_BYTES && (remote.blobPath !== null || remote.size !== local.size);
+    // Too big to upload, but the server must still learn that its file was replaced. Not if it has
+    // heard so from another device: two of them would then correct each other for ever.
+    const isUntold = local.size > MAX_UPLOAD_BYTES && !isElsewhere(remote);
     return { row: { ...row, ...file, dirty: isUntold ? 1 : row.dirty }, keepBytes: true };
   }
   return {
@@ -337,6 +340,7 @@ async function findStranded(): Promise<ItemRow[]> {
 export function rerootStranded(): Promise<number> {
   return db.transaction('rw', db.items, async () => {
     const stranded = await findStranded();
+    if (!stranded.length) return 0;
     await moveItems(
       stranded.map((item) => item.id),
       null,
