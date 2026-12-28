@@ -10,6 +10,10 @@ const sources = import.meta.glob<string>('/src/**/*.{ts,tsx}', {
 const STATIC =
   /^\s*(?:import|export)\s+(?!type\s)[^;'"]*?from\s*['"]([^'"]+)['"]|^\s*import\s*['"]([^'"]+)['"]/gm;
 
+/** The source without its comments, whose quotes and words are not code. */
+const code = (file: string) =>
+  sources[file]!.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|\s)\/\/.*$/gm, '$1');
+
 function resolve(from: string, specifier: string) {
   if (!specifier.startsWith('.')) return undefined;
   const path = new URL(specifier, `file://${from}`).pathname;
@@ -20,7 +24,7 @@ function resolve(from: string, specifier: string) {
 function loadedWith(file: string) {
   const files: string[] = [];
   const packages: string[] = [];
-  for (const [, from, bare] of sources[file]!.matchAll(STATIC)) {
+  for (const [, from, bare] of code(file).matchAll(STATIC)) {
     const specifier = (from ?? bare)!;
     const target = resolve(file, specifier);
     if (target) files.push(target);
@@ -33,6 +37,18 @@ const IMAGE_TOOLS = '/src/editors/image/';
 const isTest = (file: string) => /\.test\.tsx?$/.test(file);
 
 describe('the image tools', () => {
+  it('are found behind a comment with an apostrophe in an import', () => {
+    sources['/probe.ts'] = [
+      'import {',
+      "  // The picture's own size.",
+      "  a, /* isn't code */",
+      "} from './src/main';",
+      "// import './src/app/App';",
+    ].join('\n');
+    expect(loadedWith('/probe.ts')).toEqual({ files: ['/src/main.tsx'], packages: [] });
+    delete sources['/probe.ts'];
+  });
+
   it('are not in the first bundle, nor their engine or its encoders', () => {
     const files = new Set(['/src/main.tsx']);
     const packages = new Set<string>();

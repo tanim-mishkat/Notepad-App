@@ -83,7 +83,12 @@ describe('BatchSheet', () => {
     await openBatch();
     choose('WebP');
     choose('500 KB');
+    // The longest side is one quiet row until it is wanted.
+    const side = sheet().getByRole('button', { name: /Longest side/, hidden: true });
+    expect([side.textContent, side.ariaExpanded]).toEqual(['Longest side Any', 'false']);
+    press('Longest side Any');
     choose('1920');
+    expect([side.textContent, side.ariaExpanded]).toEqual(['Longest side 1920 px', 'true']);
     press('Convert');
 
     await waitFor(() => expect(useToast.getState().current?.message).toBe('3 saved'));
@@ -94,12 +99,12 @@ describe('BatchSheet', () => {
       ]),
     );
     expect(await names()).toEqual([
-      'a (edited).webp',
       'a.jpg',
-      'b (edited).webp',
+      'a.webp',
       'b.png',
-      'c (edited).webp',
+      'b.webp',
       'c.heic',
+      'c.webp',
       'Plan',
     ]);
     expect(done).toHaveBeenCalledTimes(1);
@@ -108,6 +113,7 @@ describe('BatchSheet', () => {
 
   it('waits for a custom side to be a size', async () => {
     await openBatch();
+    press('Longest side Any');
     fireEvent.click(
       within(sheet().getByRole('radiogroup', { name: 'Longest side', hidden: true })).getByRole(
         'radio',
@@ -148,12 +154,82 @@ describe('BatchSheet', () => {
     expect(sheet().getByText('b.png')).toBeDefined();
     expect(sheet().queryByRole('radio', { hidden: true })).toBeNull();
     expect(finish).toBeDefined();
+    // While it runs there is one thing to do.
+    expect(sheet().queryByRole('button', { name: 'Convert', hidden: true })).toBeNull();
 
     press('Cancel');
+    expect(open()).toBe(false);
     await waitFor(() => expect(useToast.getState().current?.message).toBe('1 of 3 saved'));
     expect(engine.processImage).toHaveBeenCalledTimes(2);
-    expect(await names()).toEqual(['a (edited).jpg', 'a.jpg', 'b.png', 'c.heic', 'Plan']);
-    expect(open()).toBe(false);
+    expect(await names()).toEqual(['a 2.jpg', 'a.jpg', 'b.png', 'c.heic', 'Plan']);
+    // Stopped, not done: whoever chose these images still has them chosen.
+    expect(done).not.toHaveBeenCalled();
+    // The form is there again for another go.
+    await waitFor(() => expect(heading()).toBe('3 images'));
+  });
+
+  it('stops a download it is waiting for, and a run that is left behind closes nothing', async () => {
+    engine.processImage.mockImplementation(() => new Promise(() => {}));
+    await openBatch();
+    press('Convert');
+    await waitFor(() => expect(engine.processImage).toHaveBeenCalledTimes(1));
+    const signal = engine.processImage.mock.calls[0]![3] as AbortSignal;
+
+    // The engine never answers; Cancel does not wait for it.
+    press('Cancel');
+    expect(signal.aborted).toBe(true);
+    await waitFor(() => expect(heading()).toBe('3 images'));
+    expect(useToast.getState().current).toBeNull();
+    expect(done).not.toHaveBeenCalled();
+  });
+
+  it('ends its run when it is taken away', async () => {
+    engine.processImage.mockImplementation(() => new Promise(() => {}));
+    await openBatch();
+    press('Convert');
+    await waitFor(() => expect(engine.processImage).toHaveBeenCalledTimes(1));
+    const signal = engine.processImage.mock.calls[0]![3] as AbortSignal;
+    expect(signal.aborted).toBe(false);
+
+    cleanup();
+    expect(signal.aborted).toBe(true);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(done).not.toHaveBeenCalled();
+    expect(useToast.getState().current).toBeNull();
+  });
+
+  it('says beforehand that a moving picture will stand still', async () => {
+    const frame = [0x2c, 0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 2, 0x44, 1, 0];
+    const bytes = [
+      0x47,
+      0x49,
+      0x46,
+      0x38,
+      0x39,
+      0x61,
+      1,
+      0,
+      1,
+      0,
+      0,
+      0,
+      0,
+      ...frame,
+      ...frame,
+      0x3b,
+    ];
+    const moving = await createItem({
+      kind: 'image',
+      name: 'wave.gif',
+      blob: new Blob([new Uint8Array(bytes)]),
+    });
+    const still = await createItem({ kind: 'image', name: 'a.jpg', blob: new Blob(['a']) });
+    const { rerender } = render(<Host items={[still]} />);
+    await sheet().findByRole('radio', { name: 'WebP', hidden: true });
+    expect(sheet().queryByText(/first frame/)).toBeNull();
+
+    rerender(<Host items={[still, moving]} />);
+    expect(await sheet().findByText('Animated images keep only the first frame.')).toBeDefined();
   });
 
   it('stops when the sheet is put away', async () => {
@@ -187,14 +263,7 @@ describe('BatchSheet', () => {
     expect(failed.map((row) => row.textContent)).toEqual([
       'b.pngImage format not supported on this device.',
     ]);
-    expect(await names()).toEqual([
-      'a (edited).jpg',
-      'a.jpg',
-      'b.png',
-      'c (edited).jpg',
-      'c.heic',
-      'Plan',
-    ]);
+    expect(await names()).toEqual(['a 2.jpg', 'a.jpg', 'b.png', 'c.heic', 'c.jpg', 'Plan']);
     expect(useToast.getState().current).toBeNull();
     expect(open()).toBe(true);
     press('Done');

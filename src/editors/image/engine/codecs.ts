@@ -54,8 +54,10 @@ export async function encodeWasm(
   quality: number,
 ): Promise<Blob> {
   const codec = await load(format);
-  // Encoding blocks the thread: let a pending abort through first.
-  await new Promise((resolve) => setTimeout(resolve));
+  // Encoding blocks the thread: let a pending abort through, before and after.
+  // Not 0: Chromium runs that ahead of timers already due.
+  const breathe = () => new Promise((resolve) => setTimeout(resolve, 1));
+  await breathe();
   let bytes;
   try {
     const rgba = new Uint8Array(data.buffer);
@@ -65,5 +67,6 @@ export async function encodeWasm(
     delete modules[format];
   }
   if (!bytes) throw new ImageError('too-large');
+  await breathe();
   return new Blob([bytes], { type: MIME[format] });
 }

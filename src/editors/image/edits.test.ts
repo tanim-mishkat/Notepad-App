@@ -5,8 +5,9 @@ import {
   editReducer,
   fitBox,
   initialEdits,
-  lockedSize,
+  isUntouched,
   naturalSize,
+  previewMatrix,
   ratioRect,
   scaledSize,
   toSource,
@@ -28,6 +29,7 @@ const crop = (x: number, y: number, width: number, height: number): EditAction =
   type: 'crop',
   rect: { x, y, width, height },
 });
+const resize = (x: number, y = x): EditAction => ({ type: 'resize', scale: { x, y } });
 
 /** Where the engine puts a source point: crop, turn clockwise, then flip. */
 function engineMaps([x, y]: [number, number], source = SOURCE, edits: Edits = {}) {
@@ -114,14 +116,16 @@ describe('editReducer', () => {
   });
 
   it('drops a resize that changes nothing, and turns one with the picture', () => {
-    expect(run({ type: 'resize', size: { width: 400, height: 300 } }).edits).toEqual({});
-    const resized = run({ type: 'resize', size: { width: 200, height: 150 } }, rotate);
+    expect(run(resize(1))).toEqual(initialEdits(SOURCE));
+    const resized = run(resize(0.5), rotate);
     expect(resized.edits).toEqual({ rotate: 90, resize: { width: 150, height: 200 } });
     expect(outputSize(SOURCE, resized.edits)).toEqual({ width: 150, height: 200 });
+    // A stretch turns with it.
+    expect(run(resize(0.5, 1), rotate).edits.resize).toEqual({ width: 300, height: 200 });
   });
 
   it('keeps the scale of a resized picture when it is cropped', () => {
-    const state = run({ type: 'resize', size: { width: 200, height: 150 } }, crop(0, 0, 100, 300));
+    const state = run(resize(0.5), crop(0, 0, 100, 300));
     expect(state.edits).toEqual({
       crop: { x: 0, y: 0, width: 100, height: 300 },
       resize: { width: 50, height: 150 },
@@ -130,6 +134,38 @@ describe('editReducer', () => {
     expect(editReducer(state, crop(0, 0, 400, 300)).edits).toEqual({
       resize: { width: 200, height: 150 },
     });
+  });
+
+  it('does not wear a resize down by cropping to a strip and back', () => {
+    const photo = { width: 4032, height: 3024 };
+    const start = editReducer(initialEdits(photo), resize(800 / 4032));
+    expect(start.edits.resize).toEqual({ width: 800, height: 600 });
+    // A strip one output pixel high would round the height away for good.
+    const strip = editReducer(start, {
+      type: 'crop',
+      rect: { x: 0, y: 0, width: 4032, height: 3 },
+    });
+    expect(strip.edits.resize).toEqual({ width: 800, height: 1 });
+    const back = editReducer(strip, { type: 'crop', rect: { x: 0, y: 0, ...photo } });
+    expect(back.edits).toEqual({ resize: { width: 800, height: 600 } });
+    // Turned four times and undone, it is the same resize still.
+    const turned = [rotate, rotate, rotate, rotate].reduce(editReducer, back);
+    expect(turned.edits).toEqual(back.edits);
+    expect(editReducer(turned, { type: 'undo' }).edits.resize).toEqual({ width: 600, height: 800 });
+  });
+
+  it('knows a picture that is itself again, with steps behind it or none', () => {
+    expect(isUntouched(run())).toBe(true);
+    const round = run(rotate, rotate, rotate, rotate);
+    expect(round.past).toHaveLength(4);
+    expect(isUntouched(round)).toBe(true);
+    // Nothing to reset, so resetting is not a step.
+    expect(editReducer(round, { type: 'reset' })).toBe(round);
+    expect(isUntouched(run(rotate))).toBe(false);
+    expect(isUntouched(run(resize(0.25)))).toBe(false);
+    // A crop of everything is no crop.
+    const state = run(rotate);
+    expect(editReducer(state, crop(0, 0, 400, 300))).toBe(state);
   });
 
   it('undoes one step at a time and resets in one, which can be undone', () => {
@@ -193,15 +229,12 @@ describe('view geometry', () => {
 });
 
 describe('sizes', () => {
-  it('locks the other side to the shape', () => {
-    expect(lockedSize(SOURCE, 'width', 200)).toEqual({ width: 200, height: 150 });
-    expect(lockedSize(SOURCE, 'height', 100)).toEqual({ width: 133, height: 100 });
-    expect(lockedSize({ width: 4000, height: 1 }, 'width', 10)).toEqual({ width: 10, height: 1 });
-  });
-
   it('scales by a factor, never to nothing', () => {
     expect(scaledSize(SOURCE, 0.5)).toEqual({ width: 200, height: 150 });
     expect(scaledSize({ width: 1, height: 1 }, 0.25)).toEqual({ width: 1, height: 1 });
+    expect(scaledSize(SOURCE, { x: 0.75, y: 1 })).toEqual({ width: 300, height: 300 });
+    // A quarter of an odd size is one scale, however its sides round.
+    expect(scaledSize({ width: 406, height: 421 }, 0.25)).toEqual({ width: 102, height: 105 });
   });
 
   it('reduces to a long side and never enlarges', () => {
@@ -336,5 +369,87 @@ describe('ratioRect', () => {
     expect(ratioRect(whole, 16 / 9, SOURCE)).toEqual({ x: 0, y: 37.5, width: 400, height: 225 });
     expect(ratioRect({ x: 0, y: 0, width: 10, height: 10 }, 1, SOURCE).x).toBe(0);
     expect(ratioRect(whole, 4 / 3, SOURCE)).toEqual(whole);
+  });
+});
+
+describe('previewMatrix', () => {
+  /** A picture as rows of numbered pixels. */
+  const grid = ({ width, height }: { width: number; height: number }) =>
+    Array.from({ length: height }, (_, y) =>
+      Array.from({ length: width }, (_, x) => y * width + x),
+    );
+  const turnCw = (rows: number[][]) => rows[0]!.map((_, x) => rows.map((row) => row[x]!).reverse());
+
+  /** What the engine writes: cut, turned clockwise, then flipped. Rows of arrays, no matrices. */
+  function written(source: { width: number; height: number }, edits: Edits) {
+    const c = edits.crop ?? { x: 0, y: 0, ...source };
+    let rows = grid(source)
+      .slice(c.y, c.y + c.height)
+      .map((row) => row.slice(c.x, c.x + c.width));
+    for (let turns = (edits.rotate ?? 0) / 90; turns > 0; turns--) rows = turnCw(rows);
+    if (edits.flipH) rows = rows.map((row) => [...row].reverse());
+    if (edits.flipV) rows = [...rows].reverse();
+    return rows;
+  }
+
+  /** What the screen shows: each source pixel put where the matrix sends its middle. */
+  function shown(source: { width: number; height: number }, edits: Edits, zoom = { x: 1, y: 1 }) {
+    const out = naturalSize(source, edits);
+    const box = { width: out.width * zoom.x, height: out.height * zoom.y };
+    const [a, b, c, d, e, f] = previewMatrix(source, edits, box);
+    const rows = Array.from({ length: out.height }, () => new Array<number>(out.width).fill(-1));
+    grid(source).forEach((row, y) =>
+      row.forEach((label, x) => {
+        const col = Math.floor((a * (x + 0.5) + c * (y + 0.5) + e) / zoom.x);
+        const line = Math.floor((b * (x + 0.5) + d * (y + 0.5) + f) / zoom.y);
+        if (rows[line]?.[col] !== undefined) rows[line]![col] = label;
+      }),
+    );
+    return rows;
+  }
+
+  const TINY = { width: 5, height: 3 };
+  const TURNS = [undefined, 90, 180, 270] as const;
+  const CROPS = [
+    undefined,
+    { x: 1, y: 1, width: 3, height: 2 },
+    { x: 3, y: 0, width: 2, height: 3 },
+  ];
+
+  it('puts every pixel where the engine writes it, for every turn, flip and crop', () => {
+    for (const rotate of TURNS) {
+      for (const flipH of [false, true]) {
+        for (const flipV of [false, true]) {
+          for (const cut of CROPS) {
+            const edits: Edits = { crop: cut, rotate, flipH, flipV };
+            expect(shown(TINY, edits), JSON.stringify(edits)).toEqual(written(TINY, edits));
+          }
+        }
+      }
+    }
+  });
+
+  it('turns before it flips: the other order is another picture', () => {
+    const edits: Edits = { rotate: 90, flipH: true };
+    expect(shown(TINY, edits)).toEqual(written(TINY, edits));
+    // Flipped first and then turned, which is what a wrong preview would draw.
+    const flippedFirst = turnCw(grid(TINY).map((row) => [...row].reverse()));
+    expect(shown(TINY, edits)).not.toEqual(flippedFirst);
+  });
+
+  it('shows the part that is cut, not the same size from the corner', () => {
+    const edits: Edits = { crop: { x: 2, y: 1, width: 2, height: 2 } };
+    expect(shown(TINY, edits)).toEqual([
+      [7, 8],
+      [12, 13],
+    ]);
+  });
+
+  it('stretches to the box on each side alone, as a resize does', () => {
+    // 5 × 3 into 10 × 9: twice as wide, three times as high, nothing left over or cut off.
+    const edits: Edits = { rotate: 270, flipV: true };
+    expect(shown(TINY, edits, { x: 2, y: 3 })).toEqual(written(TINY, edits));
+    const size = outputSize({ width: 400, height: 200 }, { resize: { width: 300, height: 300 } });
+    expect(previewMatrix({ width: 400, height: 200 }, {}, size)).toEqual([0.75, 0, 0, 1.5, 0, 0]);
   });
 });

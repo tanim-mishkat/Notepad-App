@@ -2,9 +2,10 @@
 // jsdom's Blob cannot be structured-cloned into fake-indexeddb; Node's can.
 import 'fake-indexeddb/auto';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { createItem, db, getBlob, getItem, listChildren, type Item } from '../../db';
+import { createItem, db, getBlob, getItem, listChildren, trashItems, type Item } from '../../db';
 import type * as Db from '../../db';
-import { imagesOf, runBatch, type BatchOptions, type BatchProgress } from './batch';
+import { countAnimated, imagesOf, runBatch, type BatchOptions, type BatchProgress } from './batch';
+import { saveBeside } from './save';
 import type * as Engine from './engine';
 import { ImageError } from './engine';
 
@@ -17,6 +18,18 @@ vi.mock('../../db', async (original) => {
   store.real = real.createItem;
   return { ...real, createItem: store.createItem };
 });
+
+const sync = vi.hoisted(() => ({ on: false, fetchBlob: vi.fn() }));
+vi.mock('../../sync/config', () => ({
+  get isSyncConfigured() {
+    return sync.on;
+  },
+}));
+vi.mock('../../app/syncControl', () => ({
+  fetchBlob: sync.fetchBlob,
+  fetchProblem: () => 'Could not download.',
+  TOO_LARGE_ELSEWHERE: 'Too large.',
+}));
 
 const jpeg = { format: 'jpeg', quality: 0.82 } as const;
 const out = () => ({ blob: new Blob(['smaller']), width: 4, height: 3, scaled: false });
@@ -38,6 +51,7 @@ beforeEach(async () => {
   store.createItem.mockImplementation(store.real as typeof createItem);
   engine.processImage.mockImplementation(async () => out());
   engine.probe.mockResolvedValue({ width: 400, height: 300, format: 'jpeg', animated: false });
+  sync.on = false;
   await Promise.all(db.tables.map((table) => table.clear()));
 });
 
@@ -58,8 +72,8 @@ describe('runBatch', () => {
     ]);
     expect(result).toMatchObject({ failed: [], total: 2, cancelled: false });
     expect(result.saved.map(({ name, parentId, kind }) => [name, parentId, kind])).toEqual([
-      ['a (edited).jpg', folder.id, 'image'],
-      ['b (edited).jpg', null, 'image'],
+      ['a.jpg', folder.id, 'image'],
+      ['b.jpg', null, 'image'],
     ]);
     expect(await (await getBlob(result.saved[0]!.id))!.text()).toBe('smaller');
     expect(engine.processImage).toHaveBeenCalledTimes(2);
@@ -81,7 +95,7 @@ describe('runBatch', () => {
     const { result, progress } = await run(items);
 
     expect(progress.map(({ done }) => done)).toEqual([0, 1, 2]);
-    expect(result.saved.map(({ name }) => name)).toEqual(['a (edited).jpg', 'c (edited).jpg']);
+    expect(result.saved.map(({ name }) => name)).toEqual(['a 2.jpg', 'c 2.jpg']);
     expect(result.failed).toEqual([{ name: 'bad.jpg', message: 'Could not read this image.' }]);
     expect(result.cancelled).toBe(false);
   });
@@ -97,7 +111,7 @@ describe('runBatch', () => {
     const { result } = await run(items, { output: jpeg }, controller.signal);
 
     expect(engine.processImage).toHaveBeenCalledTimes(2);
-    expect(result.saved.map(({ name }) => name)).toEqual(['a (edited).jpg']);
+    expect(result.saved.map(({ name }) => name)).toEqual(['a 2.jpg']);
     expect(result).toMatchObject({ failed: [], total: 3, cancelled: true });
   });
 
@@ -127,15 +141,16 @@ describe('runBatch', () => {
       [{}, output],
     ]);
     expect(result.saved.map(({ name, mime }) => [name, mime])).toEqual([
-      ['big (edited).webp', 'image/webp'],
-      ['small (edited).webp', 'image/webp'],
+      ['big.webp', 'image/webp'],
+      ['small.webp', 'image/webp'],
     ]);
   });
 
   it('ends when storage is full, since nothing more can be saved', async () => {
     const items = [await image('a.jpg'), await image('b.jpg'), await image('c.jpg')];
     store.createItem.mockImplementation(async (input) => {
-      if (input.name === 'b (edited).jpg') throw new DOMException('full', 'QuotaExceededError');
+      if (input.name === 'b.jpg' && input.blob)
+        throw new DOMException('full', 'QuotaExceededError');
       return (store.real as typeof createItem)(input);
     });
 
@@ -155,5 +170,71 @@ describe('runBatch', () => {
       { name: 'empty.png', message: 'This file is empty. Import it again.' },
     ]);
     expect(result.saved).toHaveLength(1);
+  });
+
+  it('stops at once when cancelled during a download, without waiting for it', async () => {
+    sync.on = true;
+    sync.fetchBlob.mockReturnValue(new Promise(() => {}));
+    const elsewhere = await image('cloud.jpg');
+    await db.blobs.delete(elsewhere.id);
+    const controller = new AbortController();
+
+    const running = run([elsewhere, await image('b.jpg')], { output: jpeg }, controller.signal);
+    await vi.waitFor(() => expect(sync.fetchBlob).toHaveBeenCalledWith(elsewhere.id));
+    controller.abort();
+
+    const { result } = await running;
+    expect(result).toMatchObject({ saved: [], failed: [], total: 2, cancelled: true });
+    expect(engine.processImage).not.toHaveBeenCalled();
+  });
+
+  it('stops at once when cancelled while a picture is being measured', async () => {
+    engine.probe.mockReturnValue(new Promise(() => {}));
+    const controller = new AbortController();
+    const running = run([await image('a.jpg')], { output: jpeg, maxSide: 100 }, controller.signal);
+    await vi.waitFor(() => expect(engine.probe).toHaveBeenCalled());
+    controller.abort();
+    expect((await running).result).toMatchObject({ saved: [], failed: [], cancelled: true });
+  });
+});
+
+describe('saveBeside', () => {
+  it('puts the copy at the top when its folder was trashed meanwhile', async () => {
+    const folder = await createItem({ kind: 'folder', name: 'Trip' });
+    const original = await image('a.png', folder.id);
+    await trashItems([folder.id]);
+
+    const copy = await saveBeside(original, new Blob(['copy']), 'jpeg', true);
+
+    expect(copy).toMatchObject({ name: 'a (edited).jpg', parentId: null, trashedAt: null });
+    expect((await listChildren(null)).map(({ name }) => name)).toEqual(['a (edited).jpg']);
+    // The original went with its folder, as it was.
+    expect((await getItem(original.id))!.parentId).toBe(folder.id);
+  });
+
+  it('keeps the name of a conversion and lets the folder make it its own', async () => {
+    const original = await image('a.jpg');
+    expect((await saveBeside(original, new Blob(['1']), 'png', false)).name).toBe('a.png');
+    expect((await saveBeside(original, new Blob(['2']), 'jpeg', false)).name).toBe('a 2.jpg');
+    expect((await saveBeside(original, new Blob(['3']), 'jpeg', true)).name).toBe('a (edited).jpg');
+  });
+});
+
+describe('countAnimated', () => {
+  const gif = (frames: number) => {
+    const header = [0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 1, 0, 1, 0, 0, 0, 0];
+    const frame = [0x2c, 0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 2, 0x44, 1, 0];
+    return new Blob([new Uint8Array([...header, ...Array(frames).fill(frame).flat(), 0x3b])]);
+  };
+
+  it('counts the pictures that move, reading only what is on this device', async () => {
+    const still = await createItem({ kind: 'image', name: 'still.gif', blob: gif(1) });
+    const moving = await createItem({ kind: 'image', name: 'moving.gif', blob: gif(3) });
+    const elsewhere = await createItem({ kind: 'image', name: 'cloud.gif', blob: gif(3) });
+    await db.blobs.delete(elsewhere.id);
+    const note = await createItem({ kind: 'note', name: 'Plan', content: 'x' });
+
+    expect(await countAnimated([still, note, elsewhere, await image('text.jpg')])).toBe(0);
+    expect(await countAnimated([still, moving, elsewhere])).toBe(1);
   });
 });

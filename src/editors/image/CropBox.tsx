@@ -10,6 +10,8 @@ interface Props {
   /** Width over height, when the shape is fixed. */
   ratio?: number;
   onChange: (rect: Rect) => void;
+  /** A drag was let go, or a key moved it: the moment to say where it is. */
+  onSettle: () => void;
 }
 
 /** Each handle with where it sits on the crop, as fractions of its width and height. */
@@ -45,9 +47,17 @@ const ARROWS: Record<string, [dx: number, dy: number]> = {
 /** Smallest crop a finger can still hold, in CSS pixels. */
 const MIN_HELD = 24;
 
-export default function CropBox({ rect, bounds, scale, ratio, onChange }: Props) {
+interface Drag {
+  pointer: number;
+  x: number;
+  y: number;
+  rect: Rect;
+  handle: Handle;
+}
+
+export default function CropBox({ rect, bounds, scale, ratio, onChange, onSettle }: Props) {
   // Where a drag began. State, so the handlers below are plain closures.
-  const [drag, setDrag] = useState<{ x: number; y: number; rect: Rect; handle: Handle }>();
+  const [drag, setDrag] = useState<Drag>();
   const min = Math.max(
     1,
     Math.min(MIN_HELD / scale.x, MIN_HELD / scale.y, bounds.width, bounds.height),
@@ -56,18 +66,28 @@ export default function CropBox({ rect, bounds, scale, ratio, onChange }: Props)
   const step = Math.max(1, Math.round(Math.max(bounds.width, bounds.height) / 100));
 
   const start = (handle: Handle) => (event: PointerEvent<HTMLElement>) => {
-    if (event.button > 0) return;
     event.stopPropagation();
-    event.currentTarget.setPointerCapture?.(event.pointerId);
-    setDrag({ x: event.clientX, y: event.clientY, rect, handle });
+    // One finger drags; a second one, or another button, is not a second drag.
+    if (event.button > 0 || drag) return;
+    try {
+      event.currentTarget.setPointerCapture?.(event.pointerId);
+    } catch {
+      // A pointer that is already gone cannot be held; the drag ends with its next event.
+    }
+    setDrag({ pointer: event.pointerId, x: event.clientX, y: event.clientY, rect, handle });
   };
   const move = (event: PointerEvent) => {
-    if (!drag) return;
+    if (drag?.pointer !== event.pointerId) return;
     const dx = (event.clientX - drag.x) / scale.x;
     const dy = (event.clientY - drag.y) / scale.y;
     onChange(dragRect(drag.rect, drag.handle, dx, dy, bounds, ratio, min));
   };
-  const end = () => setDrag(undefined);
+  // Lifted, cancelled by the system, or taken away with its capture: the drag is over.
+  const end = (event: PointerEvent) => {
+    if (drag?.pointer !== event.pointerId) return;
+    setDrag(undefined);
+    onSettle();
+  };
   const nudge = (handle: Handle) => (event: KeyboardEvent) => {
     const arrow = ARROWS[event.key];
     if (!arrow) return;
@@ -75,6 +95,9 @@ export default function CropBox({ rect, bounds, scale, ratio, onChange }: Props)
     event.stopPropagation();
     const by = event.shiftKey ? 1 : step;
     onChange(dragRect(rect, handle, arrow[0] * by, arrow[1] * by, bounds, ratio, min));
+  };
+  const settle = (event: KeyboardEvent) => {
+    if (ARROWS[event.key]) onSettle();
   };
 
   const place = {
@@ -100,7 +123,9 @@ export default function CropBox({ rect, bounds, scale, ratio, onChange }: Props)
         onPointerMove={move}
         onPointerUp={end}
         onPointerCancel={end}
+        onLostPointerCapture={end}
         onKeyDown={nudge('move')}
+        onKeyUp={settle}
       >
         {HANDLES.map(([handle, label, x, y]) => (
           <button

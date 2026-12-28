@@ -1,6 +1,6 @@
 import { useEffect, useRef } from 'react';
 import type { Edits } from './engine';
-import type { Size } from './edits';
+import { previewMatrix, type Size } from './edits';
 
 interface Props {
   blob: Blob;
@@ -14,8 +14,10 @@ interface Props {
 }
 
 /**
- * The original, shown as its edits would leave it. Only CSS moves it: the browser decodes
- * and scales the file itself, so a large photo is never drawn at full size here.
+ * The original, shown as its edits would leave it. It is laid out at its own size and one
+ * transform does the rest, the same mapping the engine applies: nothing is left to how a
+ * browser fits one kind of picture or another into a box. Only CSS moves it, so a large
+ * photo is never redrawn here.
  */
 export default function Picture({ blob, alt, source, edits, box, pixelated, onError }: Props) {
   const image = useRef<HTMLImageElement>(null);
@@ -26,41 +28,22 @@ export default function Picture({ blob, alt, source, edits, box, pixelated, onEr
     return () => URL.revokeObjectURL(url);
   }, [blob]);
 
-  const sideways = edits.rotate === 90 || edits.rotate === 270;
-  // The crop before it is turned.
-  const width = sideways ? box.height : box.width;
-  const height = sideways ? box.width : box.height;
-  const crop = edits.crop ?? { x: 0, y: 0, ...source };
-  const scaleX = width / crop.width;
-  const scaleY = height / crop.height;
-
   return (
     <div className="absolute inset-0 overflow-hidden">
-      <div
-        className="absolute top-1/2 left-1/2 overflow-hidden"
+      <img
+        ref={image}
+        alt={alt}
+        draggable={false}
+        decoding="async"
+        onError={onError}
+        className="absolute top-0 left-0 max-w-none origin-top-left select-none"
         style={{
-          width,
-          height,
-          // Applied right to left: turned, then flipped, then centred.
-          transform: `translate(-50%, -50%) scale(${edits.flipH ? -1 : 1}, ${edits.flipV ? -1 : 1}) rotate(${edits.rotate ?? 0}deg)`,
+          width: source.width,
+          height: source.height,
+          transform: `matrix(${previewMatrix(source, edits, box).join(',')})`,
+          imageRendering: pixelated ? 'pixelated' : undefined,
         }}
-      >
-        <img
-          ref={image}
-          alt={alt}
-          draggable={false}
-          decoding="async"
-          onError={onError}
-          className="absolute max-w-none select-none"
-          style={{
-            width: source.width * scaleX,
-            height: source.height * scaleY,
-            left: -crop.x * scaleX,
-            top: -crop.y * scaleY,
-            imageRendering: pixelated ? 'pixelated' : undefined,
-          }}
-        />
-      </div>
+      />
     </div>
   );
 }

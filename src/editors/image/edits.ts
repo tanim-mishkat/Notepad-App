@@ -11,23 +11,38 @@ export interface Rect extends Size {
   y: number;
 }
 
-export interface EditState {
+/** Final pixels per pixel of the picture as it is seen, along each of its sides. */
+export interface Scale {
+  x: number;
+  y: number;
+}
+
+export interface Step {
+  /** What the engine is asked for; its `resize` is `scale` in whole pixels. */
+  edits: Edits;
+  /** The resize as it was asked for, so that cropping and turning do not wear it down. */
+  scale?: Scale;
+}
+
+export interface EditState extends Step {
   /** The picture after EXIF orientation. */
   source: Size;
-  edits: Edits;
-  /** Earlier edits, oldest first. */
-  past: Edits[];
+  /** Earlier steps, oldest first. */
+  past: Step[];
 }
 
 export type EditAction =
   | { type: 'crop'; rect: Rect } // source pixels
   | { type: 'rotate' } // 90° clockwise, as seen
   | { type: 'flip'; axis: 'h' | 'v' } // as seen
-  | { type: 'resize'; size: Size } // final pixels
+  | { type: 'resize'; scale: Scale }
   | { type: 'undo' }
   | { type: 'reset' };
 
 export const initialEdits = (source: Size): EditState => ({ source, edits: {}, past: [] });
+
+/** Nothing changed: the result would be the picture itself. */
+export const isUntouched = ({ edits, scale }: Step) => !scale && Object.keys(edits).length === 0;
 
 const atLeastOne = (value: number) => Math.max(1, Math.round(value));
 const clamp = (value: number, min: number, max: number) => Math.min(Math.max(value, min), max);
@@ -39,7 +54,7 @@ export const naturalSize = (source: Size, edits: Edits): Size =>
   outputSize(source, { ...edits, resize: undefined });
 
 /** Only what differs from the untouched picture, in one key order, so states compare. */
-function tidy(source: Size, { crop, rotate, flipH, flipV, resize }: Edits): Edits {
+function tidy(source: Size, { crop, rotate, flipH, flipV }: Edits, scale?: Scale): Step {
   const edits: Edits = {};
   if (crop) {
     const x = clamp(Math.round(crop.x), 0, source.width - 1);
@@ -51,59 +66,58 @@ function tidy(source: Size, { crop, rotate, flipH, flipV, resize }: Edits): Edit
   if (rotate) edits.rotate = rotate;
   if (flipH) edits.flipH = true;
   if (flipV) edits.flipV = true;
-  if (resize) {
-    const size = { width: atLeastOne(resize.width), height: atLeastOne(resize.height) };
-    const natural = naturalSize(source, edits);
-    if (size.width !== natural.width || size.height !== natural.height) edits.resize = size;
-  }
-  return edits;
+  if (!scale || (scale.x === 1 && scale.y === 1)) return { edits };
+  // Rounded here and nowhere else: the scale itself stays exact.
+  const natural = outputSize(source, edits);
+  const size = {
+    width: atLeastOne(natural.width * scale.x),
+    height: atLeastOne(natural.height * scale.y),
+  };
+  if (size.width !== natural.width || size.height !== natural.height) edits.resize = size;
+  return { edits, scale: { x: scale.x, y: scale.y } };
 }
 
-function apply(source: Size, edits: Edits, action: EditAction): Edits {
+function apply({ edits, scale }: Step, action: EditAction): Step {
   switch (action.type) {
     case 'rotate':
       // A turn after a flip is the other flip after the turn.
       return {
-        ...edits,
-        rotate: (((edits.rotate ?? 0) + 90) % 360) as Edits['rotate'],
-        flipH: edits.flipV,
-        flipV: edits.flipH,
-        resize: edits.resize && swap(edits.resize),
+        edits: {
+          ...edits,
+          rotate: (((edits.rotate ?? 0) + 90) % 360) as Edits['rotate'],
+          flipH: edits.flipV,
+          flipV: edits.flipH,
+        },
+        scale: scale && { x: scale.y, y: scale.x },
       };
     case 'flip':
-      return action.axis === 'h'
-        ? { ...edits, flipH: !edits.flipH }
-        : { ...edits, flipV: !edits.flipV };
-    case 'crop': {
-      const next = tidy(source, { ...edits, crop: action.rect, resize: undefined });
-      if (!edits.resize) return next;
-      // A resized picture keeps its scale, so the crop cuts what is on screen.
-      const before = naturalSize(source, edits);
-      const after = naturalSize(source, next);
       return {
-        ...next,
-        resize: {
-          width: (after.width * edits.resize.width) / before.width,
-          height: (after.height * edits.resize.height) / before.height,
-        },
+        edits:
+          action.axis === 'h'
+            ? { ...edits, flipH: !edits.flipH }
+            : { ...edits, flipV: !edits.flipV },
+        scale,
       };
-    }
+    case 'crop':
+      // A resized picture keeps its scale, so the crop cuts what is on screen.
+      return { edits: { ...edits, crop: action.rect }, scale };
     case 'resize':
-      return { ...edits, resize: action.size };
+      return { edits, scale: action.scale };
     default:
-      return {};
+      return { edits: {} };
   }
 }
 
 export function editReducer(state: EditState, action: EditAction): EditState {
-  const { source, edits, past } = state;
+  const { source, edits, scale, past } = state;
   if (action.type === 'undo') {
-    return past.length ? { source, edits: past.at(-1)!, past: past.slice(0, -1) } : state;
+    return past.length ? { source, ...past.at(-1)!, past: past.slice(0, -1) } : state;
   }
-  const next = tidy(source, apply(source, edits, action));
+  const step = apply({ edits, scale }, action);
+  const next = tidy(source, step.edits, step.scale);
   // What changes nothing is not a step to undo.
-  if (JSON.stringify(next) === JSON.stringify(edits)) return state;
-  return { source, edits: next, past: [...past, edits] };
+  if (JSON.stringify(next) === JSON.stringify(tidy(source, edits, scale))) return state;
+  return { source, ...next, past: [...past, scale ? { edits, scale } : { edits }] };
 }
 
 /** Size of the whole picture as it is seen: turned, not cropped or resized. */
@@ -143,20 +157,43 @@ export function toSource(rect: Rect, source: Size, edits: Edits): Rect {
   return turn(mirror(rect, view, edits), view, back);
 }
 
+export type Matrix = [a: number, b: number, c: number, d: number, e: number, f: number];
+
+/**
+ * Where a source pixel lands in a `box` that shows the result, as a CSS `matrix()`: cut,
+ * turned clockwise, flipped, then stretched over the box. The engine's own order, so the
+ * picture on screen is the file whatever kind of source it is.
+ */
+export function previewMatrix(source: Size, edits: Edits, box: Size): Matrix {
+  const crop = edits.crop ?? { x: 0, y: 0, ...source };
+  const turned = sideways(edits) ? swap(crop) : { width: crop.width, height: crop.height };
+  // The turn, about the corner of the crop, moved back into view.
+  let [a, b, c, d, e, f] = (
+    {
+      0: [1, 0, 0, 1, 0, 0],
+      90: [0, 1, -1, 0, crop.height, 0],
+      180: [-1, 0, 0, -1, crop.width, crop.height],
+      270: [0, -1, 1, 0, 0, crop.width],
+    } as Record<number, Matrix>
+  )[edits.rotate ?? 0]!;
+  e -= a * crop.x + c * crop.y;
+  f -= b * crop.x + d * crop.y;
+  if (edits.flipH) [a, c, e] = [-a, -c, turned.width - e];
+  if (edits.flipV) [b, d, f] = [-b, -d, turned.height - f];
+  const x = box.width / turned.width;
+  const y = box.height / turned.height;
+  return [a * x, b * y, c * x, d * y, e * x, f * y];
+}
+
 /** The crop in view pixels; the whole view without one. */
 export const cropInView = (source: Size, edits: Edits): Rect =>
   toView(edits.crop ?? { x: 0, y: 0, ...source }, source, edits);
 
-/** `base` scaled so that one side is `value`, keeping its shape. */
-export const lockedSize = (base: Size, side: keyof Size, value: number): Size =>
-  side === 'width'
-    ? { width: value, height: atLeastOne((value * base.height) / base.width) }
-    : { width: atLeastOne((value * base.width) / base.height), height: value };
-
-export const scaledSize = (base: Size, factor: number): Size => ({
-  width: atLeastOne(base.width * factor),
-  height: atLeastOne(base.height * factor),
-});
+/** `base` at `scale`, in whole pixels. */
+export const scaledSize = (base: Size, scale: number | Scale): Size => {
+  const { x, y } = typeof scale === 'number' ? { x: scale, y: scale } : scale;
+  return { width: atLeastOne(base.width * x), height: atLeastOne(base.height * y) };
+};
 
 /** `size` reduced to fit a long side; never enlarged. */
 export function withinSide(size: Size, maxSide: number): Size {

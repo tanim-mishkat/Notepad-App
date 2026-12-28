@@ -16,7 +16,11 @@ interface Props<T> {
 
 const STEPS: Record<string, number> = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 };
 
-/** One choice out of a few, side by side. A radio group: one tab stop, arrows choose. */
+/**
+ * One choice out of a few, as one track divided by hairlines. The chosen part takes the
+ * colour of the file kind it is in, and the plain inverse outside any. A radio group: one
+ * tab stop, arrows choose.
+ */
 export default function Segmented<T extends string | number | null>({
   label,
   value,
@@ -43,7 +47,7 @@ export default function Segmented<T extends string | number | null>({
       role="radiogroup"
       aria-label={label}
       onKeyDown={move}
-      className={`grid auto-cols-fr grid-flow-col gap-1.5 ${className}`}
+      className={`grid auto-cols-fr grid-flow-col overflow-hidden rounded-xl border border-line ${className}`}
     >
       {options.map((option, index) => (
         <button
@@ -54,7 +58,7 @@ export default function Segmented<T extends string | number | null>({
           disabled={disabled}
           tabIndex={index === Math.max(current, 0) ? 0 : -1}
           onClick={() => onChange(option.value)}
-          className="min-h-11 min-w-0 truncate rounded-xl border border-line px-0.5 text-sm font-medium tabular-nums transition hover:bg-surface-2 active:scale-[0.97] disabled:pointer-events-none disabled:opacity-40 aria-checked:border-accent aria-checked:bg-accent/15 aria-checked:text-accent"
+          className="min-h-11 min-w-0 truncate border-l border-line px-1 text-sm font-medium text-text-2 tabular-nums transition-colors first:border-l-0 hover:bg-surface-2 focus-visible:-outline-offset-2 disabled:pointer-events-none disabled:opacity-40 aria-checked:bg-inverse aria-checked:text-inverse-text in-data-kind:aria-checked:bg-accent/15 in-data-kind:aria-checked:text-accent max-[21rem]:text-xs md:px-3"
         >
           {option.label}
         </button>

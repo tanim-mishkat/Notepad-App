@@ -29,7 +29,9 @@ export default function KindScreen({ kind }: { kind: WorkKind }) {
         openWhenReady(
           pickAndImport(acceptFor(kind)).then((created) => {
             if (created.length === 1) return created[0];
-            if (kind === 'image' && created.length) setBatch({ open: true, items: created });
+            // What was picked may hold other files; without two images there is no batch.
+            const images = created.filter((item) => item.kind === 'image');
+            if (kind === 'image' && images.length > 1) setBatch({ open: true, items: images });
           }),
         ),
     },

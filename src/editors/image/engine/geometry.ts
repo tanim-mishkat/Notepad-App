@@ -103,17 +103,24 @@ export function rasterSize(
   return sizeWithin(crop, exact ? whole : scale, maxArea);
 }
 
-/** `crop` in a copy of the image scaled by `x`, `y`: whole pixels, none from outside the crop. */
-export function inwardRect(crop: Rect, x: number, y: number, copy: Size): Rect {
-  const side = (start: number, length: number, factor: number, max: number) => {
+/**
+ * `crop` in a `copy` of the image: whole pixels, none from outside the crop. A reduced copy went
+ * through a filter, so a side that cuts through the picture gives up one pixel more.
+ */
+export function inwardRect(crop: Rect, source: Size, copy: Size): Rect {
+  const side = (start: number, length: number, full: number, max: number) => {
+    const factor = max / full;
+    const extra = factor < 1 ? 1 : 0;
     // The tolerance keeps a whole number that the division left a hair off.
-    const from = Math.max(0, Math.min(max - 1, Math.ceil(start * factor - 1e-6)));
-    const to = Math.min(max, Math.floor((start + length) * factor + 1e-6));
-    return [from, Math.max(1, to - from)];
+    const first = Math.ceil(start * factor - 1e-6) + (start > 0 ? extra : 0);
+    const last = Math.floor((start + length) * factor + 1e-6) - (start + length < full ? extra : 0);
+    if (last > first) return [first, Math.min(max, last) - first];
+    // Too thin to spare any: the one pixel at its middle.
+    return [Math.min(max - 1, Math.floor((start + length / 2) * factor)), 1];
   };
-  const [left, width] = side(crop.x, crop.width, x, copy.width);
-  const [top, height] = side(crop.y, crop.height, y, copy.height);
-  return { x: left, y: top, width, height };
+  const [x, width] = side(crop.x, crop.width, source.width, copy.width);
+  const [y, height] = side(crop.y, crop.height, source.height, copy.height);
+  return { x, y, width, height };
 }
 
 /** The `a b c d` of the canvas transform that rotates, then flips. */

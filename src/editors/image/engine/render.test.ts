@@ -51,11 +51,9 @@ function bitmap(width: number, height: number): FakeBitmap {
 
 let source: Size;
 const createImageBitmap = vi.fn(async (input: unknown, ...args: unknown[]) => {
-  if (input instanceof Blob) {
-    const { resizeWidth, resizeHeight } = (args[0] ?? {}) as ImageBitmapOptions;
-    return bitmap(resizeWidth ?? source.width, resizeHeight ?? source.height);
-  }
-  return bitmap(args[2] as number, args[3] as number);
+  if (input instanceof FakeCanvas) return bitmap(input.width, input.height);
+  const { resizeWidth, resizeHeight } = (args[0] ?? {}) as ImageBitmapOptions;
+  return bitmap(resizeWidth ?? source.width, resizeHeight ?? source.height);
 });
 
 const encoded = (size: number) => async (_: FakeCanvas, type: string) =>
@@ -105,23 +103,52 @@ describe('decoding', () => {
     });
   });
 
-  it('scales a crop from a bitmap of its own', async () => {
+  /** The canvases drawn from the decoded bitmap. */
+  const copies = () => canvases.filter((canvas) => canvas.draws[0]?.[0] === bitmaps[0]);
+
+  // `createImageBitmap(bitmap, x, y, ...)` takes the wrong part of a turned photo in Chromium.
+  it('copies a crop through a canvas of its own before scaling it', async () => {
     const crop = { x: 10, y: 20, width: 100, height: 50 };
     await render(job({ crop, resize: { width: 20, height: 10 } }));
     // A small picture is cropped from its own pixels, not from a resampled copy.
     expect(createImageBitmap.mock.calls[0]![1]).toEqual({ imageOrientation: 'from-image' });
-    expect(createImageBitmap.mock.calls[1]!.slice(1)).toEqual([10, 20, 100, 50]);
+    expect(copies().map((canvas) => canvas.size)).toEqual([{ width: 100, height: 50 }]);
+    expect(copies()[0]!.draws[0]!.slice(1)).toEqual([-10, -20, 400, 300]);
+    expect(createImageBitmap.mock.calls[1]).toEqual([copies()[0]]);
     expect(bitmaps[0]!.close).toHaveBeenCalled();
-    // The first step is drawn from the cropped bitmap, not the whole one.
-    expect(pictures()[0]!.draws[0]![0]).toBe(bitmaps[1]);
     expectAllFreed();
   });
 
-  it('rounds the crop inward after a reduced decode', async () => {
+  it('keeps clear of the outside after a reduced decode', async () => {
     source = { width: 6000, height: 4000 };
     const crop = { x: 1001, y: 1001, width: 1000, height: 1000 };
     await render(job({ crop, resize: { width: 100, height: 100 } }));
-    expect(createImageBitmap.mock.calls[1]!.slice(1)).toEqual([201, 201, 199, 199]);
+    expect(copies()[0]!.size).toEqual({ width: 197, height: 197 });
+    expect(copies()[0]!.draws[0]!.slice(1)).toEqual([-202, -202, 1200, 800]);
+  });
+
+  it('reduces a crop the device cannot copy 1:1', async () => {
+    source = { width: 6000, height: 4000 };
+    device.holds = ({ width, height }) => width * height <= SAFE_AREA;
+    const crop = { x: 100, y: 100, width: 5800, height: 3800 };
+    const result = await render(job({ crop, resize: { width: 2900, height: 1900 } }));
+    expect([result.width, result.height]).toEqual([2900, 1900]);
+    const [copy] = copies()
+      .filter((canvas) => canvas.size.width > 5000)
+      .slice(-1);
+    expect(copy!.size.width * copy!.size.height).toBeLessThanOrEqual(SAFE_AREA);
+    expectAllFreed();
+  });
+
+  it('frees the whole bitmap when the crop cannot be copied', async () => {
+    createImageBitmap
+      .mockImplementationOnce(async () => bitmap(400, 300))
+      .mockImplementationOnce(async () =>
+        Promise.reject(new DOMException('', 'InvalidStateError')),
+      );
+    const work = render(job({ crop: { x: 1, y: 1, width: 40, height: 30 } }));
+    await expect(work).rejects.toMatchObject({ code: 'too-large' });
+    expectAllFreed();
   });
 });
 

@@ -226,31 +226,35 @@ describe('rasterSize', () => {
 
 describe('inwardRect', () => {
   const crop = { x: 1001, y: 1001, width: 1000, height: 1000 };
+  const source = { width: 6000, height: 4000 };
 
   it('keeps whole pixels as they are', () => {
-    expect(inwardRect(crop, 1, 1, { width: 3000, height: 3000 })).toEqual(crop);
-    const tenth = { x: 10, y: 20, width: 30, height: 40 };
-    expect(inwardRect(tenth, 0.1, 0.1, { width: 100, height: 100 })).toEqual({
-      x: 1,
-      y: 2,
-      width: 3,
-      height: 4,
+    expect(inwardRect(crop, source, source)).toEqual(crop);
+  });
+
+  it('keeps a pixel clear of the outside in a reduced copy', () => {
+    expect(inwardRect(crop, source, { width: 1200, height: 800 })).toEqual({
+      x: 202,
+      y: 202,
+      width: 197,
+      height: 197,
     });
   });
 
-  it('takes no pixel that reaches outside the crop', () => {
-    expect(inwardRect(crop, 0.2, 0.2, { width: 1200, height: 800 })).toEqual({
-      x: 201,
-      y: 201,
-      width: 199,
-      height: 199,
+  it('gives up nothing on a side that is the edge of the picture', () => {
+    const corner = { x: 0, y: 3000, width: 1000, height: 1000 };
+    expect(inwardRect(corner, source, { width: 600, height: 400 })).toEqual({
+      x: 0,
+      y: 301,
+      width: 99,
+      height: 99,
     });
   });
 
-  it('keeps one pixel of a crop smaller than that, inside the copy', () => {
-    const last = { x: 3999, y: 0, width: 1, height: 1 };
-    expect(inwardRect(last, 0.1, 0.1, { width: 400, height: 300 })).toEqual({
-      x: 399,
+  it('keeps the middle pixel of a crop too thin to spare any', () => {
+    const thin = { x: 5999, y: 0, width: 1, height: 15 };
+    expect(inwardRect(thin, source, { width: 600, height: 400 })).toEqual({
+      x: 599,
       y: 0,
       width: 1,
       height: 1,

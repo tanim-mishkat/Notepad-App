@@ -1,4 +1,5 @@
 import type { InputHTMLAttributes, Ref } from 'react';
+import { wholeNumber } from './output';
 
 type Props = Omit<InputHTMLAttributes<HTMLInputElement>, 'onChange' | 'value'> & {
   label: string;
@@ -34,11 +35,10 @@ export default function NumberField({
         inputMode="numeric"
         autoComplete="off"
         enterKeyHint="done"
-        maxLength={5}
         value={value}
         // Typing replaces the number instead of adding to it.
         onFocus={(event) => event.currentTarget.select()}
-        onChange={(event) => onChange(event.target.value.replace(/\D/g, ''))}
+        onChange={(event) => onChange(wholeNumber(event.target.value))}
         className="w-full min-w-0 flex-1 bg-transparent text-base tabular-nums outline-none"
         {...rest}
       />

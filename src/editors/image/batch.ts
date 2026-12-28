@@ -5,6 +5,7 @@ import { errorMessage, isQuotaError } from '../../files/errors';
 import { isSyncConfigured } from '../../sync/config';
 import { withinSide } from './edits';
 import { probe, processImage, type Edits, type Output } from './engine';
+import { isAnimated, sniff, SNIFF_BYTES } from './engine/sniff';
 import { saveBeside } from './save';
 
 export interface BatchOptions {
@@ -46,6 +47,25 @@ async function read(item: Item): Promise<Blob> {
   }
 }
 
+/** How many of the images on this device move. Ones only in the cloud are not fetched to see. */
+export async function countAnimated(items: Item[]): Promise<number> {
+  let count = 0;
+  for (const item of imagesOf(items)) {
+    try {
+      const blob = await getBlob(item.id);
+      if (!blob) continue;
+      const head = new Uint8Array(await blob.slice(0, SNIFF_BYTES).arrayBuffer());
+      const format = sniff(head);
+      // GIF frames can be anywhere in the file.
+      const bytes = format === 'gif' ? new Uint8Array(await blob.arrayBuffer()) : head;
+      if (format && isAnimated(bytes, format)) count++;
+    } catch {
+      // Unreadable here is reported by the run itself.
+    }
+  }
+  return count;
+}
+
 /**
  * Saves a converted copy beside each image. One that fails is reported and the rest go on;
  * a full disk ends the run, since nothing after it could be saved either.
@@ -58,21 +78,28 @@ export async function runBatch(
 ): Promise<BatchResult> {
   const images = imagesOf(items);
   const result: BatchResult = { saved: [], failed: [], total: images.length, cancelled: false };
+  // Cancelling does not wait for a download or a decode that cannot be stopped.
+  const cancelled = new Promise<never>((_, reject) => {
+    if (signal.aborted) reject(signal.reason);
+    signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+  });
+  cancelled.catch(() => {});
+  const unlessCancelled = <T>(work: Promise<T>) => Promise.race([work, cancelled]);
 
   for (const [done, item] of images.entries()) {
     if (signal.aborted) break;
     onProgress({ done, total: images.length, current: item.name });
     try {
-      const blob = await read(item);
+      const blob = await unlessCancelled(read(item));
       const edits: Edits = {};
       if (maxSide) {
-        const size = await probe(blob);
+        const size = await unlessCancelled(probe(blob));
         if (Math.max(size.width, size.height) > maxSide) edits.resize = withinSide(size, maxSide);
       }
-      const made = await processImage(blob, edits, output, signal);
-      result.saved.push(await saveBeside(item, made.blob, output.format));
+      const made = await unlessCancelled(processImage(blob, edits, output, signal));
+      result.saved.push(await saveBeside(item, made.blob, output.format, false));
     } catch (error) {
-      if ((error as Error).name === 'AbortError') break;
+      if (signal.aborted || (error as Error).name === 'AbortError') break;
       const message =
         error instanceof Unavailable
           ? error.message

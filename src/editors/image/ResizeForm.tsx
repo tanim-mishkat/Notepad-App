@@ -3,60 +3,58 @@ import { useState, type FormEvent } from 'react';
 import Button from '../../ui/Button';
 import IconButton from '../../ui/IconButton';
 import Segmented from '../../ui/Segmented';
-import { lockedSize, scaledSize, type Size } from './edits';
+import { scaledSize, type Scale, type Size } from './edits';
 import NumberField from './NumberField';
 
 interface Props {
   /** The size without a resize: after crop and rotation. */
   base: Size;
-  /** The size now. */
-  size: Size;
-  onApply: (size: Size) => void;
+  /** The resize now; one on both sides without any. */
+  scale: Scale;
+  onApply: (scale: Scale) => void;
   onCancel: () => void;
 }
 
 const PERCENTS = [25, 50, 75, 100];
 
-const sameShape = (a: Size, b: Size) =>
-  lockedSize(b, 'width', a.width).height === a.height ||
-  lockedSize(b, 'height', a.height).width === a.width;
-
-export default function ResizeForm({ base, size, onApply, onCancel }: Props) {
-  const [width, setWidth] = useState(String(size.width));
-  const [height, setHeight] = useState(String(size.height));
-  // A picture stretched earlier opens unlocked, so it is not snapped back.
-  const [locked, setLocked] = useState(() => sameShape(size, base));
-
-  const next = { width: Number(width), height: Number(height) };
-  const valid = next.width >= 1 && next.height >= 1;
-  const percent = PERCENTS.find((value) => {
-    const scaled = scaledSize(base, value / 100);
-    return scaled.width === next.width && scaled.height === next.height;
+export default function ResizeForm({ base, scale, onApply, onCancel }: Props) {
+  // The scale is what is kept; the fields show it in whole pixels.
+  const [next, setNext] = useState(scale);
+  const [typed, setTyped] = useState(() => {
+    const size = scaledSize(base, scale);
+    return { width: String(size.width), height: String(size.height) };
   });
+  // Locked is one scale for both sides, so a stretched picture opens unlocked.
+  const [locked, setLocked] = useState(scale.x === scale.y);
+
+  const valid = Number(typed.width) >= 1 && Number(typed.height) >= 1;
+  const percent = PERCENTS.find((value) => next.x === value / 100 && next.y === value / 100);
+
+  const show = (to: Scale) => {
+    const size = scaledSize(base, to);
+    setNext(to);
+    setTyped({ width: String(size.width), height: String(size.height) });
+  };
 
   function type(side: keyof Size, digits: string) {
     const value = Number(digits);
-    const other = locked && value >= 1 ? lockedSize(base, side, value) : undefined;
-    if (side === 'width') {
-      setWidth(digits);
-      if (other) setHeight(String(other.height));
+    if (!(value >= 1)) return setTyped({ ...typed, [side]: digits });
+    const factor = value / base[side];
+    if (locked) {
+      const size = scaledSize(base, factor);
+      setNext({ x: factor, y: factor });
+      // The typed side stays as typed; the other follows.
+      setTyped({ width: String(size.width), height: String(size.height), [side]: digits });
     } else {
-      setHeight(digits);
-      if (other) setWidth(String(other.width));
+      setNext(side === 'width' ? { ...next, x: factor } : { ...next, y: factor });
+      setTyped({ ...typed, [side]: digits });
     }
-  }
-
-  function scale(value: number) {
-    const scaled = scaledSize(base, value / 100);
-    setWidth(String(scaled.width));
-    setHeight(String(scaled.height));
-    setLocked(true);
   }
 
   function lock() {
     setLocked(!locked);
     // Locking takes the width as given.
-    if (!locked && next.width >= 1) setHeight(String(lockedSize(base, 'width', next.width).height));
+    if (!locked) show({ x: next.x, y: next.x });
   }
 
   function submit(event: FormEvent) {
@@ -71,14 +69,14 @@ export default function ResizeForm({ base, size, onApply, onCancel }: Props) {
         <NumberField
           label="Width"
           prefix="W"
-          value={width}
+          value={typed.width}
           onChange={(digits) => type('width', digits)}
           className="flex-1"
         />
         <NumberField
           label="Height"
           prefix="H"
-          value={height}
+          value={typed.height}
           onChange={(digits) => type('height', digits)}
           className="flex-1"
         />
@@ -94,7 +92,11 @@ export default function ResizeForm({ base, size, onApply, onCancel }: Props) {
         label="Scale"
         value={percent ?? null}
         options={PERCENTS.map((value) => ({ value, label: `${value}%` }))}
-        onChange={(value) => value !== null && scale(value)}
+        onChange={(value) => {
+          if (value === null) return;
+          setLocked(true);
+          show({ x: value / 100, y: value / 100 });
+        }}
       />
       <div className="flex justify-end gap-2 pt-1">
         <Button variant="secondary" onClick={onCancel}>

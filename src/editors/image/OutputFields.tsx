@@ -40,16 +40,14 @@ export default function OutputFields({ options, onChange, formats, found, disabl
 
   return (
     <>
-      <section>
-        <h3 className={`${LABEL} pb-2`}>Format</h3>
-        <Segmented
-          label="Format"
-          value={format}
-          disabled={disabled}
-          options={formats.map((value) => ({ value, label: FORMAT_LABELS[value] }))}
-          onChange={(value) => onChange({ ...options, format: value })}
-        />
-      </section>
+      {/* The four names say what they are; the group is named for those who cannot see them. */}
+      <Segmented
+        label="Format"
+        value={format}
+        disabled={disabled}
+        options={formats.map((value) => ({ value, label: FORMAT_LABELS[value] }))}
+        onChange={(value) => onChange({ ...options, format: value })}
+      />
 
       <section>
         <div className={`flex justify-between ${LABEL}`}>

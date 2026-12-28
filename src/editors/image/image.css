@@ -79,6 +79,13 @@
   touch-action: none;
 }
 
+/* The frame is already the accent colour: focus is a second line, clear of it. */
+.crop-area:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 3px;
+  box-shadow: 0 0 0 3px var(--bg);
+}
+
 /* A 44 px target around a small visible mark. */
 .crop-handle {
   position: absolute;

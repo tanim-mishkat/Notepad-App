@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState } from 'react';
+import { ChevronDown } from 'lucide-react';
+import { useEffect, useId, useRef, useState } from 'react';
 import type { Item } from '../../db';
 import Button from '../../ui/Button';
 import ErrorText from '../../ui/ErrorText';
@@ -6,7 +7,7 @@ import KindGlyph from '../../ui/KindGlyph';
 import Segmented, { type Option } from '../../ui/Segmented';
 import Sheet from '../../ui/Sheet';
 import { toast } from '../../ui/toast';
-import { imagesOf, runBatch, type BatchProgress, type BatchResult } from './batch';
+import { countAnimated, imagesOf, runBatch, type BatchProgress, type BatchResult } from './batch';
 import { supportedOutputs, type OutFormat } from './engine';
 import './image.css';
 import NumberField from './NumberField';
@@ -44,18 +45,23 @@ function Content({ open, items, onClose, onDone }: Props) {
   const [options, setOptions] = useState(() => defaultOptions('jpeg'));
   const [side, setSide] = useState<Side>(null);
   const [customSide, setCustomSide] = useState('');
+  const [sizing, setSizing] = useState(false);
+  const [animated, setAnimated] = useState(0);
   const [phase, setPhase] = useState<Phase>({ name: 'setup' });
   const abort = useRef<AbortController>(undefined);
+  const mounted = useRef(false);
+  const sidesId = useId();
 
   useEffect(() => {
-    let active = true;
-    void supportedOutputs().then((supported) => active && setFormats(supported));
+    mounted.current = true;
+    void supportedOutputs().then((supported) => mounted.current && setFormats(supported));
+    void countAnimated(items).then((count) => mounted.current && setAnimated(count));
     return () => {
-      active = false;
+      mounted.current = false;
       // Leaving ends the run; what is saved stays.
       abort.current?.abort();
     };
-  }, []);
+  }, [items]);
 
   // A sheet that is put away is not left working out of sight.
   useEffect(() => {
@@ -65,6 +71,10 @@ function Content({ open, items, onClose, onDone }: Props) {
   const output = toOutput(options);
   const maxSide = side === 'custom' ? Number(customSide) : (side ?? undefined);
   const running = phase.name === 'running';
+  const sideMissing = side === 'custom' && !(maxSide! >= 1);
+  // A size still to be typed is not folded away.
+  const sizingOpen = sizing || sideMissing;
+  const sideLabel = side === null ? 'Any' : sideMissing ? 'Custom' : `${maxSide} px`;
 
   async function start() {
     if (!output || running) return;
@@ -74,18 +84,22 @@ function Content({ open, items, onClose, onDone }: Props) {
     const result = await runBatch(
       images,
       { output, maxSide },
-      (progress) => setPhase({ name: 'running', progress }),
+      (progress) => mounted.current && setPhase({ name: 'running', progress }),
       controller.signal,
     );
-    onDone?.();
     const saved = result.saved.length;
-    if (result.failed.length) return setPhase({ name: 'done', result });
-    onClose();
     if (result.cancelled) {
+      // Stopped: the sheet was already put away, and the selection is still wanted.
       if (saved) toast(`${saved} of ${result.total} saved`);
-    } else {
-      toast(saved === 1 ? 'Saved' : `${saved} saved`);
+      if (mounted.current) setPhase({ name: 'setup' });
+      return;
     }
+    if (!mounted.current) return void (saved && toast(saved === 1 ? 'Saved' : `${saved} saved`));
+    onDone?.();
+    if (result.failed.length) return setPhase({ name: 'done', result });
+    setPhase({ name: 'setup' });
+    onClose();
+    toast(saved === 1 ? 'Saved' : `${saved} saved`);
   }
 
   if (phase.name === 'done') {
@@ -148,20 +162,43 @@ function Content({ open, items, onClose, onDone }: Props) {
       ) : (
         <>
           <OutputFields options={options} onChange={setOptions} formats={formats} />
-          <section>
-            <h3 className="pb-2 text-sm font-medium text-text-2">Longest side</h3>
-            <Segmented label="Longest side" value={side} options={SIDES} onChange={setSide} />
-            {side === 'custom' && (
-              <NumberField
-                label="Longest side in pixels"
-                suffix="px"
-                value={customSide}
-                autoFocus
-                className="mt-2"
-                onChange={setCustomSide}
-              />
-            )}
+          <section className="border-t border-line">
+            <h3>
+              <button
+                type="button"
+                aria-expanded={sizingOpen}
+                aria-controls={sidesId}
+                onClick={() => setSizing(!sizingOpen)}
+                className="flex min-h-11 w-full items-center justify-between gap-3 text-sm font-medium text-text-2"
+              >
+                Longest side{' '}
+                <span className="flex items-center gap-1 text-text tabular-nums">
+                  {sideLabel}
+                  <ChevronDown
+                    size={16}
+                    className={`text-text-3 transition-transform ${sizingOpen ? 'rotate-180' : ''}`}
+                    aria-hidden
+                  />
+                </span>
+              </button>
+            </h3>
+            <div id={sidesId} hidden={!sizingOpen} className="pb-1">
+              <Segmented label="Longest side" value={side} options={SIDES} onChange={setSide} />
+              {side === 'custom' && (
+                <NumberField
+                  label="Longest side in pixels"
+                  suffix="px"
+                  value={customSide}
+                  autoFocus
+                  className="mt-2"
+                  onChange={setCustomSide}
+                />
+              )}
+            </div>
           </section>
+          {animated > 0 && (
+            <p className="text-sm text-text-2">Animated images keep only the first frame.</p>
+          )}
         </>
       )}
 
@@ -170,18 +207,16 @@ function Content({ open, items, onClose, onDone }: Props) {
           variant="secondary"
           onClick={() => {
             abort.current?.abort();
-            if (!running) onClose();
+            onClose();
           }}
         >
           Cancel
         </Button>
-        <Button
-          disabled={!images.length || !output || (side === 'custom' && !(maxSide! >= 1))}
-          loading={running}
-          onClick={start}
-        >
-          Convert
-        </Button>
+        {!running && (
+          <Button disabled={!images.length || !output || sideMissing} onClick={start}>
+            Convert
+          </Button>
+        )}
       </div>
     </div>
   );

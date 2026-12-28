@@ -5,8 +5,8 @@ import {
   Crop,
   History,
   LoaderCircle,
+  MoveDiagonal,
   RotateCw,
-  Scaling,
   Undo2,
   type LucideIcon,
 } from 'lucide-react';
@@ -20,11 +20,11 @@ import {
   type KeyboardEvent,
 } from 'react';
 import { createPortal } from 'react-dom';
+import { navigate } from 'wouter/use-browser-location';
 import FileSummary from '../../app/FileSummary';
-import { formatBytes } from '../../app/format';
 import WithBlob from '../../app/WithBlob';
-import type { Item } from '../../db';
-import { exportItem } from '../../files/actions';
+import { getItem, type Item } from '../../db';
+import { exportItem, itemHref } from '../../files/actions';
 import Button from '../../ui/Button';
 import { useDismissable } from '../../ui/dismiss';
 import ErrorText from '../../ui/ErrorText';
@@ -32,30 +32,70 @@ import IconButton from '../../ui/IconButton';
 import KindGlyph from '../../ui/KindGlyph';
 import Segmented from '../../ui/Segmented';
 import Sheet from '../../ui/Sheet';
+import { toast } from '../../ui/toast';
 import { TopBarSlot } from '../../ui/topBarSlot';
 import { useSingleFlight } from '../../ui/useSingleFlight';
 import CropBox from './CropBox';
+import { dropDraft, leaveDraft, wantDraft, wantedDraft } from './drafts';
 import {
   cropInView,
   editReducer,
   fitBox,
   initialEdits,
+  isUntouched,
   naturalSize,
   ratioRect,
   toSource,
   viewSize,
   wholeRect,
   type EditAction,
+  type EditState,
   type Rect,
   type Size,
 } from './edits';
-import { ImageError, outputSize, probe, type ImageInfo } from './engine';
+import { ImageError, outputSize, probe, type Edits, type ImageInfo } from './engine';
 import './image.css';
+import { formatSize } from './output';
 import OutputSheet from './OutputSheet';
 import Picture from './Picture';
 import ResizeForm from './ResizeForm';
 
 const dimensions = ({ width, height }: Size) => `${width} × ${height}`;
+
+/** A step as it is read out, with the new size where it changed. */
+function spoken(done: string, source: Size, before: Edits, after: Edits) {
+  const size = dimensions(outputSize(source, after));
+  return size === dimensions(outputSize(source, before)) ? done : `${done}, ${size}`;
+}
+
+/** Tells one picture's bytes from another's, for state that belongs to one of them. */
+const blobIds = new WeakMap<Blob, number>();
+let lastBlobId = 0;
+function blobId(blob: Blob) {
+  if (!blobIds.has(blob)) blobIds.set(blob, ++lastBlobId);
+  return blobIds.get(blob)!;
+}
+
+/**
+ * Edits that are left unsaved are not lost without a word: they are kept for the session,
+ * and the toast brings the picture back with them.
+ */
+function leaveWith(item: Item, state: EditState) {
+  void getItem(item.id)
+    .catch(() => undefined)
+    .then((now) => {
+      // A picture that was deleted has its own Undo.
+      if (!now || now.trashedAt !== null) return;
+      leaveDraft(item.id, state);
+      toast('Edits discarded', {
+        label: 'Undo',
+        run: () => {
+          wantDraft(item.id);
+          navigate(itemHref(item), { state: { inApp: true } });
+        },
+      });
+    });
+}
 
 /** Follows an element's size. Stays at zero where nothing is laid out. */
 function useSize() {
@@ -91,8 +131,11 @@ function ratios(view: Size): { value: RatioKey; label: string; ratio?: number }[
   ];
 }
 
+// From `md` the bar is one row above the picture, with the size between tools and buttons.
 const BAR =
-  'shrink-0 border-t border-line pb-[env(safe-area-inset-bottom)] md:order-first md:border-t-0 md:border-b md:pb-0';
+  'shrink-0 md:order-first md:flex md:min-h-14 md:items-center md:gap-2 md:border-b md:border-line md:px-2';
+const ROW = 'border-t border-line pb-[env(safe-area-inset-bottom)] md:contents';
+const NO_SCALE = { x: 1, y: 1 };
 /** Room for the crop handles around the picture. */
 const CROP_INSET = 24;
 const STEPS: Record<string, number> = { ArrowRight: 1, ArrowLeft: -1 };
@@ -105,11 +148,12 @@ interface EditorProps {
 }
 
 function Editor({ item, blob, info, onBroken }: EditorProps) {
-  const [{ source, edits, past }, dispatch] = useReducer(
+  const [state, dispatch] = useReducer(
     editReducer,
     { width: info.width, height: info.height },
-    initialEdits,
+    (size) => wantedDraft(item.id, size) ?? initialEdits(size),
   );
+  const { source, edits, scale, past } = state;
   const [crop, setCrop] = useState<{ rect: Rect; ratio: RatioKey } | null>(null);
   const [resize, setResize] = useState({ open: false, seq: 0 });
   // Mounted on first use: nothing is asked of the engine until a file is wanted.
@@ -121,26 +165,49 @@ function Editor({ item, blob, info, onBroken }: EditorProps) {
   const tools = useRef<HTMLDivElement>(null);
   const cropping = crop !== null;
 
+  // What the screen is left with, for the handlers and the goodbye below.
+  const latest = useRef({ item, state, here: false, saved: false });
+  useEffect(() => {
+    Object.assign(latest.current, { item, state });
+  });
+  useEffect(() => {
+    const now = latest.current;
+    now.here = true;
+    dropDraft(now.item.id);
+    return () => {
+      now.here = false;
+      // Development mounts twice: only a screen that stays gone was left.
+      queueMicrotask(() => {
+        if (!now.here && !now.saved && !isUntouched(now.state)) leaveWith(now.item, now.state);
+      });
+    };
+  }, []);
+
   const canUndo = past.length > 0;
 
+  // A live region speaks only when its text changes: the same words twice differ by a space.
+  const say = (text: string) => setSaid((last) => (last === text ? `${text}\u00a0` : text));
   const act = (action: EditAction, done: string) => {
+    const next = editReducer(state, action);
+    // What changed nothing is not announced as done.
+    if (next === state) return;
     dispatch(action);
-    // A live region speaks only when its text changes: the same step twice differs by a space.
-    setSaid((last) => (last === done ? `${done}\u00a0` : done));
+    say(spoken(done, source, edits, next.edits));
   };
-  const undo = () => canUndo && act({ type: 'undo' }, 'Undone');
+  const undo = () => act({ type: 'undo' }, 'Undone');
 
   const view = viewSize(source, edits);
   const options = ratios(view);
-  /** The crop being made, in source pixels. */
-  const cropped = (made: { rect: Rect; ratio: RatioKey }) => {
+  /** The edits a crop in the making would leave. */
+  const withCrop = (made: { rect: Rect; ratio: RatioKey }) => {
     const ratio = options.find(({ value }) => value === made.ratio)?.ratio;
-    return toSource(wholeRect(made.rect, ratio, view), source, edits);
+    const rect = toSource(wholeRect(made.rect, ratio, view), source, edits);
+    return { rect, edits: editReducer(state, { type: 'crop', rect }).edits };
   };
   const startCrop = () => setCrop({ rect: cropInView(source, edits), ratio: 'free' });
   const endCrop = (keep: boolean) => {
     if (!crop) return;
-    if (keep) act({ type: 'crop', rect: cropped(crop) }, 'Cropped');
+    if (keep) act({ type: 'crop', rect: withCrop(crop).rect }, 'Cropped');
     setCrop(null);
   };
   useDismissable(cropping, () => endCrop(false));
@@ -165,14 +232,17 @@ function Editor({ item, blob, info, onBroken }: EditorProps) {
         !typing
       ) {
         event.preventDefault();
-        if (!canUndo) return;
+        const before = latest.current.state;
+        const next = editReducer(before, { type: 'undo' });
+        if (next === before) return;
         dispatch({ type: 'undo' });
-        setSaid((last) => (last === 'Undone' ? 'Undone\u00a0' : 'Undone'));
+        const text = spoken('Undone', before.source, before.edits, next.edits);
+        setSaid((last) => (last === text ? `${text}\u00a0` : text));
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [cropping, canUndo]);
+  }, [cropping]);
 
   // While cropping, the whole picture is shown as it is turned; the crop is drawn over it.
   const shown = crop ? { rotate: edits.rotate, flipH: edits.flipH, flipV: edits.flipV } : edits;
@@ -181,11 +251,8 @@ function Editor({ item, blob, info, onBroken }: EditorProps) {
     width: Math.max(0, stage.width - 2 * inset),
     height: Math.max(0, stage.height - 2 * inset),
   });
-  const pending = crop
-    ? editReducer({ source, edits, past }, { type: 'crop', rect: cropped(crop) }).edits
-    : edits;
-  const size = outputSize(source, pending);
-  const pristine = !crop && past.length === 0 && Object.keys(edits).length === 0;
+  const size = outputSize(source, crop ? withCrop(crop).edits : edits);
+  const untouched = isUntouched(state);
 
   const TOOLS: { label: string; icon: LucideIcon; run: () => void; popup?: boolean }[] = [
     { label: 'Crop', icon: Crop, run: startCrop },
@@ -202,7 +269,7 @@ function Editor({ item, blob, info, onBroken }: EditorProps) {
     },
     {
       label: 'Resize',
-      icon: Scaling,
+      icon: MoveDiagonal,
       run: () => setResize(({ seq }) => ({ open: true, seq: seq + 1 })),
       popup: true,
     },
@@ -229,7 +296,7 @@ function Editor({ item, blob, info, onBroken }: EditorProps) {
         !cropping &&
         createPortal(
           <>
-            {past.length > 1 && (
+            {!untouched && past.length > 1 && (
               <IconButton
                 icon={History}
                 label="Reset"
@@ -266,53 +333,55 @@ function Editor({ item, blob, info, onBroken }: EditorProps) {
                 scale={{ x: box.width / view.width, y: box.height / view.height }}
                 ratio={options.find(({ value }) => value === crop.ratio)?.ratio}
                 onChange={(rect) => setCrop({ ...crop, rect })}
+                onSettle={() => say(`Crop ${dimensions(size)}`)}
               />
             )}
           </div>
         </div>
       </div>
 
-      <p className="shrink-0 truncate px-4 py-2 text-center text-sm text-text-2 tabular-nums">
-        <span aria-live="polite">{dimensions(size)}</span>
-        {pristine && ` · ${formatBytes(blob.size)}`}
-      </p>
       <p role="status" className="sr-only">
         {said}
       </p>
 
-      {crop ? (
-        <div className={BAR}>
-          <div className="flex flex-col gap-2 p-2 md:flex-row md:items-center">
+      <div className={BAR}>
+        {/* Not live: it changes with every step of a drag. Steps are said above, when they end. */}
+        <p className="truncate px-4 py-2 text-center text-sm text-text-2 tabular-nums md:order-2 md:ml-auto md:px-2 md:py-0">
+          <span>{dimensions(size)}</span>
+          {!crop && untouched && ` · ${formatSize(blob.size)}`}
+        </p>
+        {crop ? (
+          <div className={`${ROW} flex flex-col gap-2 p-2`}>
             <Segmented
               label="Ratio"
-              className="md:flex-1"
+              className="md:order-1 md:w-fit"
               value={crop.ratio}
               options={options}
               onChange={(value) => {
                 const { ratio } = options.find((option) => option.value === value)!;
-                setCrop({
+                const next = {
                   ratio: value,
                   rect: ratio ? ratioRect(crop.rect, ratio, view) : crop.rect,
-                });
+                };
+                setCrop(next);
+                say(`Crop ${dimensions(outputSize(source, withCrop(next).edits))}`);
               }}
             />
-            <div className="flex justify-end gap-2">
+            <div className="flex justify-end gap-2 md:order-3">
               <Button variant="secondary" onClick={() => endCrop(false)}>
                 Cancel
               </Button>
               <Button onClick={() => endCrop(true)}>Done</Button>
             </div>
           </div>
-        </div>
-      ) : (
-        <div className={BAR}>
-          <div className="flex h-14 items-center gap-2 px-2">
+        ) : (
+          <div className={`${ROW} flex h-14 items-center gap-2 px-2`}>
             <div
               ref={tools}
               role="toolbar"
               aria-label="Image tools"
               onKeyDown={move}
-              className="flex"
+              className="flex md:order-1"
             >
               {TOOLS.map(({ label, icon, run, popup }, index) => (
                 <IconButton
@@ -331,7 +400,7 @@ function Editor({ item, blob, info, onBroken }: EditorProps) {
               ))}
             </div>
             <Button
-              className="ml-auto"
+              className="ml-auto md:order-3 md:ml-0"
               aria-haspopup="dialog"
               onClick={(event) => {
                 event.currentTarget.focus({ preventScroll: true });
@@ -341,8 +410,8 @@ function Editor({ item, blob, info, onBroken }: EditorProps) {
               Save
             </Button>
           </div>
-        </div>
-      )}
+        )}
+      </div>
 
       <Sheet
         open={resize.open}
@@ -353,10 +422,10 @@ function Editor({ item, blob, info, onBroken }: EditorProps) {
           <ResizeForm
             key={resize.seq}
             base={naturalSize(source, edits)}
-            size={outputSize(source, edits)}
+            scale={scale ?? NO_SCALE}
             onCancel={() => setResize((state) => ({ ...state, open: false }))}
             onApply={(next) => {
-              act({ type: 'resize', size: next }, 'Resized');
+              act({ type: 'resize', scale: next }, 'Resized');
               setResize((state) => ({ ...state, open: false }));
             }}
           />
@@ -370,6 +439,9 @@ function Editor({ item, blob, info, onBroken }: EditorProps) {
           blob={blob}
           info={info}
           edits={edits}
+          onSaved={() => {
+            latest.current.saved = true;
+          }}
         />
       )}
     </div>
@@ -383,7 +455,7 @@ function Problem({ item, message }: { item: Item; message: string }) {
     <div className="flex flex-1 flex-col items-center justify-center gap-3 p-4 text-center">
       <KindGlyph kind="image" />
       <p className="max-w-full font-medium [overflow-wrap:anywhere]">{item.name}</p>
-      <p className="text-sm text-text-3 tabular-nums">{formatBytes(item.size)}</p>
+      <p className="text-sm text-text-3 tabular-nums">{formatSize(item.size)}</p>
       <ErrorText>{message}.</ErrorText>
       <div className="mt-3 flex gap-3">
         <Button onClick={() => once(() => exportItem(item.id, 'share'))}>Share</Button>
@@ -430,6 +502,7 @@ function Loader({ item, blob }: { item: Item; blob: Blob }) {
   if ('error' in state) return <Problem item={item} message={state.error.message} />;
   return (
     <Editor
+      key={blobId(state.blob)}
       item={item}
       blob={state.blob}
       info={state.info}

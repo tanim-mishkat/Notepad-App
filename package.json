@@ -9,8 +9,9 @@
     "build": "pnpm typecheck && vite build",
     "preview": "vite preview",
     "test": "vitest run",
+    "test:browser": "node tests/browser/run.mjs",
     "lint": "eslint .",
-    "typecheck": "tsc -b",
+    "typecheck": "tsc -b tsconfig.json tests/browser",
     "format": "prettier --write .",
     "generate-icons": "pwa-assets-generator",
     "cap:sync": "pnpm build && cap sync"
@@ -64,6 +65,7 @@
     "fake-indexeddb": "^6.2.9",
     "globals": "^17.15.1",
     "jsdom": "^31.3.0",
+    "playwright-core": "1.64.1",
     "prettier": "^3.10.3",
     "tailwindcss": "^4.3.5",
     "typescript": "~6.0.3",

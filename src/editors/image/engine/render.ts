@@ -141,17 +141,25 @@ async function decodeCrop(job: Job, scale: number): Promise<ImageBitmap> {
   const whole = await decode(job, scale);
   const crop = cropRect(source, edits.crop);
   if (crop.width === source.width && crop.height === source.height) return whole;
-  const { x, y, width, height } = inwardRect(
-    crop,
-    whole.width / source.width,
-    whole.height / source.height,
-    whole,
-  );
+  const rect = inwardRect(crop, source, whole);
+  let surface: Surface | undefined;
   try {
-    return await createImageBitmap(whole, x, y, width, height);
-  } catch {
-    throw new ImageError('unreadable');
+    // Copied 1:1, unless the device cannot hold that (a large crop on iOS 17 and older).
+    const size =
+      rect.width * rect.height <= SAFE_AREA || canAllocate(rect)
+        ? rect
+        : sizeWithin(rect, 1, SAFE_AREA);
+    const x = size.width / rect.width;
+    const y = size.height / rect.height;
+    surface = createSurface(size);
+    // Through a canvas: `createImageBitmap(whole, x, y, ...)` takes the wrong part of a photo
+    // that EXIF turns by a quarter, in Chromium.
+    surface.ctx.drawImage(whole, -rect.x * x, -rect.y * y, whole.width * x, whole.height * y);
+    return await createImageBitmap(surface.canvas);
+  } catch (error) {
+    throw error instanceof ImageError ? error : new ImageError('too-large');
   } finally {
+    release(surface);
     whole.close();
   }
 }

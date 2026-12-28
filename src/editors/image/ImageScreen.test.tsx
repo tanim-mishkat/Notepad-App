@@ -3,13 +3,14 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testi
 import { Blob as NodeBlob } from 'node:buffer';
 import { useState } from 'react';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
-import { createItem, db, getBlob, getItem, listChildren, type Item } from '../../db';
+import { createItem, db, getBlob, getItem, listChildren, trashItems, type Item } from '../../db';
 import type * as Db from '../../db';
 import { TopBarSlot } from '../../ui/topBarSlot';
 import { useToast } from '../../ui/toast';
 import type * as Engine from './engine';
 import { ImageError, outputSize, type Edits } from './engine';
 import ImageScreen from './ImageScreen';
+import { wholeNumber } from './output';
 
 const engine = vi.hoisted(() => ({
   probe: vi.fn(),
@@ -84,9 +85,11 @@ beforeEach(async () => {
   engine.processImage.mockImplementation(async () => made());
   platform.saveFile.mockResolvedValue(true);
   platform.shareFile.mockResolvedValue('shared');
-  useToast.setState({ current: null });
   history.replaceState(null, '', '/');
   await Promise.all(db.tables.map((table) => table.clear()));
+  // After whatever the screen of the test before said on its way out.
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  useToast.setState({ current: null });
 });
 
 afterEach(cleanup);
@@ -138,8 +141,13 @@ describe('the picture and its tools', () => {
     expect(screen.getByText(size({ rotate: 90 }))).toBeDefined();
     expect(screen.getByText('300 × 400')).toBeDefined();
     // The preview has the shape of the result, and is never drawn larger than the file.
-    const frame = screen.getByRole('img', { name: 'photo.jpg' }).parentElement!.parentElement!;
-    expect(frame.parentElement!.style.cssText).toBe('width: 300px; height: 400px;');
+    const picture = screen.getByRole('img', { name: 'photo.jpg' });
+    expect(picture.parentElement!.parentElement!.style.cssText).toBe(
+      'width: 300px; height: 400px;',
+    );
+    // Laid out at its own size and moved by one transform, the engine's mapping.
+    expect([picture.style.width, picture.style.height]).toEqual(['400px', '300px']);
+    expect(picture.style.transform).toBe('matrix(0, 1, -1, 0, 300, 0)');
 
     press('Crop');
     choose('1:1');
@@ -164,6 +172,59 @@ describe('the picture and its tools', () => {
     expect(screen.getByText('300 × 300')).toBeDefined();
   });
 
+  it('offers Reset only while there is something to reset', async () => {
+    await openImage();
+    await tools();
+    const said = () => screen.getByRole('status').textContent;
+    for (let turn = 0; turn < 3; turn++) press('Rotate');
+    expect(button('Reset')).toBeDefined();
+    press('Rotate');
+    // Round once: the picture is itself, with four steps to undo and nothing to reset.
+    expect(screen.queryByRole('button', { name: 'Reset' })).toBeNull();
+    expect(screen.getByText(/14 B/)).toBeDefined();
+    expect(button('Undo').getAttribute('aria-disabled')).toBeNull();
+
+    // A crop of the whole picture is not a step, and is not said to be one.
+    press('Crop');
+    press('Done');
+    expect(said()).toBe('Rotated, 400 × 300');
+  });
+
+  it('follows one finger, and lets go when the system takes the touch away', async () => {
+    await openImage();
+    await tools();
+    press('Crop');
+    const area = screen.getByRole('group', { name: 'Crop area' });
+    const said = () => screen.getByRole('status').textContent;
+    // 50 of the picture's pixels, as far as they are on a stage 342 wide.
+    const fifty = (50 * 342) / 400;
+    fireEvent.pointerDown(button('Right edge'), { pointerId: 1, clientX: 300, clientY: 100 });
+    fireEvent.pointerMove(area, { pointerId: 1, clientX: 300 - fifty, clientY: 100 });
+    expect(screen.getByText('350 × 300')).toBeDefined();
+
+    // A second finger neither moves the crop nor starts a drag of its own.
+    fireEvent.pointerMove(area, { pointerId: 2, clientX: 0, clientY: 0 });
+    fireEvent.pointerDown(button('Bottom edge'), { pointerId: 2, clientX: 100, clientY: 300 });
+    fireEvent.pointerMove(area, { pointerId: 2, clientX: 100, clientY: 30 });
+    fireEvent.pointerUp(area, { pointerId: 2 });
+    expect(screen.getByText('350 × 300')).toBeDefined();
+    // Nothing is said while it moves, only where it ends.
+    expect(said()).toBe('');
+
+    fireEvent.pointerCancel(area, { pointerId: 1 });
+    expect(said()).toBe('Crop 350 × 300');
+    fireEvent.pointerMove(area, { pointerId: 1, clientX: 0, clientY: 100 });
+    expect(screen.getByText('350 × 300')).toBeDefined();
+
+    // Losing the capture ends a drag as well.
+    fireEvent.pointerDown(button('Right edge'), { pointerId: 3, clientX: 300, clientY: 100 });
+    fireEvent.pointerMove(area, { pointerId: 3, clientX: 300 - fifty, clientY: 100 });
+    fireEvent.lostPointerCapture(area, { pointerId: 3 });
+    fireEvent.pointerMove(area, { pointerId: 3, clientX: 0, clientY: 100 });
+    expect(screen.getByText('300 × 300')).toBeDefined();
+    expect(said()).toBe('Crop 300 × 300');
+  });
+
   it('crops from the keyboard and gives the crop up on Cancel', async () => {
     await openImage();
     await tools();
@@ -172,6 +233,8 @@ describe('the picture and its tools', () => {
 
     fireEvent.keyDown(button('Left edge'), { key: 'ArrowRight' });
     expect(screen.getByText('396 × 300')).toBeDefined();
+    fireEvent.keyUp(button('Left edge'), { key: 'ArrowRight' });
+    expect(screen.getByRole('status').textContent).toBe('Crop 396 × 300');
     fireEvent.keyDown(button('Left edge'), { key: 'ArrowRight', shiftKey: true });
     expect(screen.getByText('395 × 300')).toBeDefined();
     press('Cancel');
@@ -189,19 +252,25 @@ describe('the picture and its tools', () => {
     await openImage();
     await tools();
     const said = () => screen.getByRole('status').textContent;
+    // The size is said with the step that changed it, not on its own.
     press('Rotate');
-    expect(said()).toBe('Rotated');
-    press('Rotate');
-    expect(said()).toBe('Rotated\u00a0');
+    expect(said()).toBe('Rotated, 300 × 400');
+    expect(screen.getByText('300 × 400').closest('[aria-live]')).toBeNull();
+    press('Flip horizontal');
+    expect(said()).toBe('Flipped');
+    press('Flip horizontal');
+    expect(said()).toBe('Flipped\u00a0');
 
     fireEvent.keyDown(window, { key: 'z', ctrlKey: true });
-    expect([said(), screen.getByText('300 × 400')]).toEqual(['Undone', expect.anything()]);
+    expect(said()).toBe('Undone');
     fireEvent.keyDown(window, { key: 'Z', metaKey: true });
     expect(said()).toBe('Undone\u00a0');
-    expect(screen.getByText(/400 × 300/)).toBeDefined();
+    fireEvent.keyDown(window, { key: 'z', ctrlKey: true });
+    expect(said()).toBe('Undone, 400 × 300');
+    expect(screen.getByText('400 × 300')).toBeDefined();
     // Nothing left to undo, nothing said.
     fireEvent.keyDown(window, { key: 'z', ctrlKey: true });
-    expect(said()).toBe('Undone\u00a0');
+    expect(said()).toBe('Undone, 400 × 300');
     expect(button('Undo').getAttribute('aria-disabled')).toBe('true');
   });
 
@@ -242,6 +311,118 @@ describe('the picture and its tools', () => {
     expect(height.value).toBe('30');
     fireEvent.click(sheet().getByRole('button', { name: 'Done' }));
     expect(screen.getByText('100 × 30')).toBeDefined();
+  });
+
+  it('opens locked again after a plain scale, whatever the rounding, and unlocked after a stretch', async () => {
+    engine.probe.mockResolvedValue({ width: 406, height: 421, format: 'jpeg', animated: false });
+    await openImage();
+    await tools();
+    const lock = () => sheet().getByRole('button', { name: 'Lock ratio' }).ariaPressed;
+    const fields = () =>
+      ['Width', 'Height'].map(
+        (name) => (sheet().getByRole('textbox', { name }) as HTMLInputElement).value,
+      );
+
+    press('Resize');
+    choose('25%');
+    fireEvent.click(sheet().getByRole('button', { name: 'Done' }));
+    expect(screen.getByText('102 × 105')).toBeDefined();
+    press('Resize');
+    expect([lock(), fields()]).toEqual(['true', ['102', '105']]);
+    expect(sheet().getByRole('radio', { name: '25%' }).ariaChecked).toBe('true');
+
+    // Done with nothing changed is not a step.
+    fireEvent.click(sheet().getByRole('button', { name: 'Done' }));
+    press('Undo');
+    expect(screen.getByText('406 × 421')).toBeDefined();
+
+    press('Resize');
+    fireEvent.click(sheet().getByRole('button', { name: 'Lock ratio' }));
+    fireEvent.change(sheet().getByRole('textbox', { name: 'Height' }), {
+      target: { value: '99,5' },
+    });
+    expect(fields()).toEqual(['406', '99']);
+    fireEvent.click(sheet().getByRole('button', { name: 'Done' }));
+    press('Resize');
+    expect([lock(), fields()]).toEqual(['false', ['406', '99']]);
+  });
+
+  it('reads a pasted number whole', () => {
+    expect(
+      [
+        '12,000',
+        '12.000',
+        '12 000 px',
+        '100.5',
+        '99,5',
+        '1,234.56',
+        '1.234,56',
+        '123456',
+        'abc',
+      ].map(wholeNumber),
+    ).toEqual(['12000', '12000', '12000', '100', '99', '1234', '1234', '12345', '']);
+  });
+
+  it('says when edits are left behind, and brings them back on Undo', async () => {
+    const first = await openImage();
+    await tools();
+    press('Rotate');
+    press('Flip vertical');
+    first.unmount();
+
+    await waitFor(() => expect(useToast.getState().current?.message).toBe('Edits discarded'));
+    const { action } = useToast.getState().current!;
+    expect(action!.label).toBe('Undo');
+    act(() => action!.run());
+    expect(location.pathname).toBe(`/open/${first.item.id}`);
+    // Inside the app still: Back leads out of the picture, not out of the app.
+    expect(history.state).toEqual({ inApp: true });
+
+    useToast.setState({ current: null });
+    const again = render(<Host item={first.item} />);
+    await tools();
+    expect(screen.getByText('300 × 400')).toBeDefined();
+    expect(screen.getByRole('img', { name: 'photo.jpg' }).style.transform).toBe(
+      'matrix(0, -1, -1, 0, 300, 400)',
+    );
+    // The steps came back with it.
+    press('Undo');
+    press('Undo');
+    expect(screen.getByText('400 × 300')).toBeDefined();
+    again.unmount();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(useToast.getState().current).toBeNull();
+
+    // Opened again without Undo, it is the picture as it is.
+    render(<Host item={first.item} />);
+    await tools();
+    expect(screen.getByText(/14 B/)).toBeDefined();
+  });
+
+  it('keeps quiet when nothing is lost: no edits, a reset, or a picture that was deleted', async () => {
+    const quiet = async () => {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(useToast.getState().current).toBeNull();
+    };
+    const plain = await openImage();
+    await tools();
+    plain.unmount();
+    await quiet();
+
+    const reset = await openImage();
+    await tools();
+    press('Rotate');
+    press('Rotate');
+    press('Reset');
+    reset.unmount();
+    await quiet();
+
+    const gone = await openImage();
+    await tools();
+    press('Rotate');
+    await trashItems([gone.item.id]);
+    gone.unmount();
+    await quiet();
   });
 
   it('frees the picture when it goes', async () => {
@@ -342,6 +523,40 @@ describe('the output sheet', () => {
     expect(third.aborted).toBe(true);
   });
 
+  it('aborts the estimate when the sheet is closed, and makes it again when it is opened', async () => {
+    engine.processImage.mockImplementation(never);
+    await openImage();
+    await tools();
+    pressSave();
+    await waitFor(() => expect(engine.processImage).toHaveBeenCalledTimes(1));
+    const first = engine.processImage.mock.calls[0]![3] as AbortSignal;
+
+    act(() => document.querySelector<HTMLDialogElement>('dialog[open]')!.close());
+    expect(first.aborted).toBe(true);
+
+    pressSave();
+    await waitFor(() => expect(engine.processImage).toHaveBeenCalledTimes(2), settled);
+    expect((engine.processImage.mock.calls[1]![3] as AbortSignal).aborted).toBe(false);
+  });
+
+  it('tries a failed estimate again when the sheet is opened again', async () => {
+    engine.processImage.mockRejectedValueOnce(new ImageError('unreadable'));
+    await openImage();
+    await tools();
+    pressSave();
+    await waitFor(() =>
+      expect(sheet().getByRole('status').textContent).toBe('Could not read this image.'),
+    );
+
+    act(() => document.querySelector<HTMLDialogElement>('dialog[open]')!.close());
+    pressSave();
+    await waitFor(() => expect(sheet().getByRole('status').textContent).toContain('6 B'), settled);
+    expect(engine.processImage).toHaveBeenCalledTimes(2);
+    expect((sheet().getByRole('button', { name: 'Save' }) as HTMLButtonElement).disabled).toBe(
+      false,
+    );
+  });
+
   it('shows the result next to the original, and what a limit did to it', async () => {
     engine.processImage.mockImplementation(async (_blob, _edits, output) =>
       made('x'.repeat(output.maxBytes ? 2048 : 600), {
@@ -360,6 +575,11 @@ describe('the output sheet', () => {
     expect(status().textContent).toMatch(/^14 B\s*to\s*600 B\s*400 × 300$/);
 
     choose('200 KB');
+    // The last result stays, dimmed, with its size, while the next one is made.
+    expect(status().textContent).toMatch(/^14 B\s*to\s*600 B\s*400 × 300$/);
+    expect(status().ariaBusy).toBe('true');
+    expect(sheet().getByRole('img', { name: 'Working' })).toBeDefined();
+    expect(sheet().getByText('Auto')).toBeDefined();
     await waitFor(() => expect(status().textContent).toContain('2 KB'), settled);
     expect(status().textContent).toContain('400 × 300to200 × 150');
     expect(sheet().getByText('Made smaller to fit.')).toBeDefined();
@@ -370,6 +590,9 @@ describe('the output sheet', () => {
     fireEvent.change(sheet().getByRole('textbox', { name: 'Limit in kilobytes' }), {
       target: { value: '1' },
     });
+    // What the last limit did is still said, with its quality, until this one has an answer.
+    expect(sheet().getByText('Made smaller to fit.')).toBeDefined();
+    expect(sheet().getByText('55')).toBeDefined();
     await waitFor(() => expect(sheet().getByText('Cannot get under 1 KB.')).toBeDefined(), settled);
   });
 
@@ -377,11 +600,15 @@ describe('the output sheet', () => {
     const { folder, item } = await openImage('photo.png');
     await tools();
     press('Flip horizontal');
+    // Reached from inside the app, as from a folder.
+    history.replaceState({ inApp: true }, '', '/');
     pressSave();
     await waitFor(() => expect(sheet().getByRole('status').textContent).toContain('6 B'));
     fireEvent.click(sheet().getByRole('button', { name: 'Save' }));
 
     await waitFor(() => expect(location.pathname).toMatch(/^\/open\//));
+    // The copy took the picture's place in history: Back goes where it went before.
+    expect(history.state).toEqual({ inApp: true });
     const created = (await getItem(location.pathname.split('/')[2]!))!;
     expect(created).toMatchObject({
       kind: 'image',
@@ -401,6 +628,94 @@ describe('the output sheet', () => {
       'photo (edited).jpg',
       'photo.png',
     ]);
+    // Saved, so nothing was left behind.
+    cleanup();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(useToast.getState().current?.message).toBe('Saved');
+  });
+
+  it('saves what is chosen when Save is tapped, not the result before it', async () => {
+    const pending: Record<string, (result: ReturnType<typeof made>) => void> = {};
+    engine.processImage.mockImplementation(
+      (_blob, _edits, output: { format: string }) =>
+        new Promise((resolve) => (pending[output.format] = resolve)),
+    );
+    await openImage();
+    await tools();
+    pressSave();
+    await waitFor(() => expect(pending.jpeg).toBeDefined());
+    await act(async () => pending.jpeg!(made('as jpeg')));
+    await waitFor(() => expect(sheet().getByRole('status').textContent).toContain('7 B'));
+
+    // A new choice, and Save before the engine has even started on it.
+    choose('WebP');
+    const save = sheet().getByRole('button', { name: 'Save' });
+    fireEvent.click(save);
+    expect(save.getAttribute('aria-busy')).toBe('true');
+    // The choice is held still until it is saved.
+    expect((sheet().getByRole('radio', { name: 'PNG' }) as HTMLButtonElement).disabled).toBe(true);
+    expect(store.createItem).toHaveBeenCalledTimes(2);
+
+    await waitFor(() => expect(pending.webp).toBeDefined(), settled);
+    await act(async () => pending.webp!(made('as webp')));
+    await waitFor(() => expect(location.pathname).toMatch(/^\/open\//));
+    const created = (await getItem(location.pathname.split('/')[2]!))!;
+    expect([created.name, created.mime]).toEqual(['photo.webp', 'image/webp']);
+    expect(await (await getBlob(created.id))!.text()).toBe('as webp');
+  });
+
+  it('makes the result again for edits made between two openings', async () => {
+    engine.processImage.mockImplementation(async (_blob, edits) => made(JSON.stringify(edits)));
+    await openImage();
+    await tools();
+    pressSave();
+    await waitFor(() => expect(sheet().getByRole('status').textContent).toContain('2 B'));
+    act(() => document.querySelector<HTMLDialogElement>('dialog[open]')!.close());
+
+    press('Rotate');
+    pressSave();
+    // The result of the picture as it was is not shown for the picture as it is.
+    expect(sheet().getByRole('status').textContent).not.toContain('2 B');
+    fireEvent.click(sheet().getByRole('button', { name: 'Save' }));
+
+    await waitFor(() => expect(location.pathname).toMatch(/^\/open\//));
+    const created = (await getItem(location.pathname.split('/')[2]!))!;
+    expect(await (await getBlob(created.id))!.text()).toBe('{"rotate":90}');
+    expect(created.name).toBe('photo (edited).jpg');
+    expect(engine.processImage).toHaveBeenCalledTimes(2);
+  });
+
+  it('puts the copy at the top when the folder was trashed meanwhile', async () => {
+    const { folder } = await openImage();
+    await tools();
+    pressSave();
+    await waitFor(() => expect(sheet().getByRole('status').textContent).toContain('6 B'));
+    await trashItems([folder.id]);
+    fireEvent.click(sheet().getByRole('button', { name: 'Save' }));
+
+    await waitFor(() => expect(location.pathname).toMatch(/^\/open\//));
+    const created = (await getItem(location.pathname.split('/')[2]!))!;
+    expect(created).toMatchObject({ name: 'photo.jpg', parentId: null, trashedAt: null });
+  });
+
+  it('stays where the user went when they left while the copy was written', async () => {
+    let write!: () => void;
+    const { unmount } = await openImage();
+    await tools();
+    press('Rotate');
+    pressSave();
+    await waitFor(() => expect(sheet().getByRole('status').textContent).toContain('6 B'));
+    store.createItem.mockImplementationOnce(async (input) => {
+      await new Promise<void>((resolve) => (write = resolve));
+      return (store.real as typeof createItem)(input);
+    });
+    fireEvent.click(sheet().getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(write).toBeDefined());
+
+    unmount();
+    write();
+    await waitFor(() => expect(useToast.getState().current?.message).toBe('Saved'));
+    expect(location.pathname).toBe('/');
   });
 
   it('waits for a running estimate instead of encoding twice', async () => {
@@ -410,6 +725,12 @@ describe('the output sheet', () => {
     await tools();
     pressSave();
     await waitFor(() => expect(engine.processImage).toHaveBeenCalledTimes(1));
+    // Sharing needs the tap itself: it waits for the result to be there, and says so.
+    for (const name of ['Share', 'Export']) {
+      expect(sheet().getByRole('button', { name }).getAttribute('aria-disabled')).toBe('true');
+      fireEvent.click(sheet().getByRole('button', { name }));
+    }
+    expect(sheet().getByRole('button', { name: 'Share' }).getAttribute('aria-busy')).toBeNull();
     const save = sheet().getByRole('button', { name: 'Save' });
     fireEvent.click(save);
     fireEvent.click(save);
@@ -417,6 +738,8 @@ describe('the output sheet', () => {
 
     await act(async () => finish(made('late')));
     await waitFor(() => expect(location.pathname).toMatch(/^\/open\//));
+    expect(platform.shareFile).not.toHaveBeenCalled();
+    expect(platform.saveFile).not.toHaveBeenCalled();
     expect(engine.processImage).toHaveBeenCalledTimes(1);
     expect(store.createItem).toHaveBeenCalledTimes(3);
   });
@@ -430,11 +753,18 @@ describe('the output sheet', () => {
     fireEvent.click(sheet().getByRole('button', { name: 'Export' }));
     await waitFor(() => expect(platform.saveFile).toHaveBeenCalledTimes(1));
     const [blob, name] = platform.saveFile.mock.calls[0]!;
-    expect([await (blob as Blob).text(), name]).toEqual(['result', 'photo (edited).jpg']);
+    // Only converted: its own name in the new format.
+    expect([await (blob as Blob).text(), name]).toEqual(['result', 'photo.jpg']);
     await waitFor(() => expect(useToast.getState().current?.message).toBe('Saved'));
     expect(document.querySelector('dialog[open]')).toBeNull();
 
+    press('Rotate');
     pressSave();
+    await waitFor(() =>
+      expect(
+        sheet().getByRole('button', { name: 'Share' }).getAttribute('aria-disabled'),
+      ).toBeNull(),
+    );
     fireEvent.click(sheet().getByRole('button', { name: 'Share' }));
     await waitFor(() => expect(platform.shareFile).toHaveBeenCalledTimes(1));
     expect(platform.shareFile.mock.calls[0]![1]).toBe('photo (edited).jpg');
