@@ -44,6 +44,9 @@ export const initialEdits = (source: Size): EditState => ({ source, edits: {}, p
 /** Nothing changed: the result would be the picture itself. */
 export const isUntouched = ({ edits, scale }: Step) => !scale && Object.keys(edits).length === 0;
 
+/** Whether both ask for the same picture. The reducer keeps edits in one key order. */
+export const sameEdits = (a: Edits, b: Edits) => JSON.stringify(a) === JSON.stringify(b);
+
 const atLeastOne = (value: number) => Math.max(1, Math.round(value));
 const clamp = (value: number, min: number, max: number) => Math.min(Math.max(value, min), max);
 const sideways = ({ rotate }: Edits) => rotate === 90 || rotate === 270;

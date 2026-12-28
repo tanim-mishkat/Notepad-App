@@ -2,7 +2,7 @@ import { act, cleanup, renderHook, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type * as Engine from './engine';
 import { ImageError, type Edits, type Output } from './engine';
-import { useEstimate } from './useEstimate';
+import { ESTIMATE_DELAY_MS, useEstimate } from './useEstimate';
 
 const engine = vi.hoisted(() => ({ processImage: vi.fn() }));
 vi.mock('./engine', async (original) => ({ ...(await original<typeof Engine>()), ...engine }));
@@ -89,6 +89,48 @@ describe('useEstimate', () => {
     rerender({ ...props, active: false });
     rerender({ ...props, active: true });
     expect(result.current.estimate.status).toBe('done');
+    expect(engine.processImage).toHaveBeenCalledTimes(2);
+  });
+
+  it('shows a result it still has without making it again, ready at once', async () => {
+    const WEBP: Output = { format: 'webp', quality: 0.8 };
+    engine.processImage.mockImplementation(async (blob: Blob, _edits, output: Output) => ({
+      ...made(blob),
+      quality: output.format === 'jpeg' ? 1 : 2,
+    }));
+    const props = { blob: new Blob(['picture']), edits: {}, output: JPEG, active: true };
+    const { result, rerender } = start(props);
+    await waitFor(() => expect(result.current.estimate.status).toBe('done'));
+
+    // Another format, and back before it was made.
+    rerender({ ...props, output: WEBP });
+    expect(result.current.estimate.status).toBe('busy');
+    rerender(props);
+    expect(result.current.estimate.status).toBe('done');
+    // What is shown is what is handed over: no wait that would use up a tap.
+    let ready: unknown;
+    void result.current.ready().then((value) => (ready = value));
+    await Promise.resolve();
+    expect(ready).toMatchObject({ quality: 1 });
+
+    await new Promise((resolve) => setTimeout(resolve, ESTIMATE_DELAY_MS + 50));
+    expect(engine.processImage).toHaveBeenCalledTimes(1);
+    expect(result.current.estimate.status).toBe('done');
+  });
+
+  it('shows a choice that failed as being tried again when it is chosen again', async () => {
+    const WEBP: Output = { format: 'webp', quality: 0.8 };
+    engine.processImage.mockRejectedValueOnce(new ImageError('too-large'));
+    const props = { blob: new Blob(['picture']), edits: {}, output: JPEG, active: true };
+    const { result, rerender } = start(props);
+    await waitFor(() => expect(result.current.estimate.status).toBe('failed'));
+
+    rerender({ ...props, output: WEBP });
+    expect(result.current.estimate.status).toBe('busy');
+    // Back before the other was made: the old failure is not what is known now.
+    rerender(props);
+    expect(result.current.estimate.status).toBe('busy');
+    await waitFor(() => expect(result.current.estimate.status).toBe('done'));
     expect(engine.processImage).toHaveBeenCalledTimes(2);
   });
 });

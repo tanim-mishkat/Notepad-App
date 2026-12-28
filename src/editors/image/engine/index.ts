@@ -2,7 +2,7 @@
 import { bitmapsOrient, load } from './element';
 import { outputSize } from './geometry';
 import { encodesNatively, rasterPlan, render } from './render';
-import { isAnimated, sniff, SNIFF_BYTES } from './sniff';
+import { isAnimated as moves, sniff, SNIFF_BYTES } from './sniff';
 import {
   abortError,
   ImageError,
@@ -44,11 +44,27 @@ export async function probe(blob: Blob): Promise<ImageInfo> {
     const { format, typed, head } = await identify(blob);
     const loaded = await load(typed, format);
     loaded.close();
-    // GIF frames can be anywhere in the file.
-    const bytes = format === 'gif' ? new Uint8Array(await blob.arrayBuffer()) : head;
-    return { ...loaded.size, format, animated: isAnimated(bytes, format) };
+    return { ...loaded.size, format, animated: await animatedIn(blob, format, head) };
   } catch (error) {
     throw toImageError(error);
+  }
+}
+
+async function animatedIn(blob: Blob, format: InFormat, head: Uint8Array) {
+  // GIF frames can be anywhere in the file.
+  return moves(format === 'gif' ? new Uint8Array(await blob.arrayBuffer()) : head, format);
+}
+
+/**
+ * Whether more than the first frame is there, from the file's bytes alone: nothing is
+ * decoded and no job is queued. False for what cannot be read.
+ */
+export async function isAnimated(blob: Blob): Promise<boolean> {
+  try {
+    const { format, head } = await identify(blob);
+    return await animatedIn(blob, format, head);
+  } catch {
+    return false;
   }
 }
 

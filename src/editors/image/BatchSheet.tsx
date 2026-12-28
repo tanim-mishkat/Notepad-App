@@ -50,6 +50,13 @@ function Content({ open, items, onClose, onDone }: Props) {
   const [phase, setPhase] = useState<Phase>({ name: 'setup' });
   const abort = useRef<AbortController>(undefined);
   const mounted = useRef(false);
+  const shown = useRef(open);
+  // What a stopped run left to tell is told once: opening again starts over.
+  const [wasOpen, setWasOpen] = useState(open);
+  if (wasOpen !== open) {
+    setWasOpen(open);
+    if (open && phase.name === 'done' && phase.result.cancelled) setPhase({ name: 'setup' });
+  }
   const sidesId = useId();
 
   useEffect(() => {
@@ -65,6 +72,7 @@ function Content({ open, items, onClose, onDone }: Props) {
 
   // A sheet that is put away is not left working out of sight.
   useEffect(() => {
+    shown.current = open;
     if (!open) abort.current?.abort();
   }, [open]);
 
@@ -89,9 +97,14 @@ function Content({ open, items, onClose, onDone }: Props) {
     );
     const saved = result.saved.length;
     if (result.cancelled) {
-      // Stopped: the sheet was already put away, and the selection is still wanted.
+      // Stopped: the selection is still wanted. What had failed is still told, here if the
+      // sheet is in view.
+      const told = mounted.current && shown.current && result.failed.length > 0;
+      if (told) return setPhase({ name: 'done', result });
       if (saved) toast(`${saved} of ${result.total} saved`);
-      if (mounted.current) setPhase({ name: 'setup' });
+      if (!mounted.current) return;
+      setPhase({ name: 'setup' });
+      if (shown.current) onClose();
       return;
     }
     if (!mounted.current) return void (saved && toast(saved === 1 ? 'Saved' : `${saved} saved`));
@@ -206,8 +219,9 @@ function Content({ open, items, onClose, onDone }: Props) {
         <Button
           variant="secondary"
           onClick={() => {
+            // A run that is stopped closes the sheet itself, unless it has failures to show.
+            if (!running) return onClose();
             abort.current?.abort();
-            onClose();
           }}
         >
           Cancel

@@ -2,6 +2,7 @@ import { ArrowRight, LoaderCircle } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { navigate } from 'wouter/use-browser-location';
 import type { Item } from '../../db';
+import { formatBytes } from '../../app/format';
 import { deliver, itemHref } from '../../files/actions';
 import { errorMessage } from '../../files/errors';
 import Button from '../../ui/Button';
@@ -24,7 +25,6 @@ import {
   defaultOptions,
   editedName,
   FIRST_FRAME,
-  formatSize,
   limitNote,
   toOutput,
   type OutputOptions,
@@ -39,11 +39,17 @@ interface Props {
   blob: Blob;
   info: ImageInfo;
   edits: Edits;
-  /** A copy was kept in the app; the screen is about to be left for it. */
-  onSaved?: () => void;
+  /** A file of these edits was saved, exported or shared. */
+  onDelivered?: (edits: Edits) => void;
 }
 
 type Task = 'save' | 'export' | 'share';
+
+const FAILED: Record<Task, string> = {
+  save: 'Could not save. Try again.',
+  export: 'Could not export. Try again.',
+  share: 'Could not share. Use Export instead.',
+};
 
 /** What gets past an estimate that failed, where there is something. */
 const WAYS_OUT: Partial<Record<ImageErrorCode, string>> = {
@@ -65,7 +71,15 @@ const Arrow = () => (
 );
 
 /** Where format and size are chosen, with the real result shown before it is kept. */
-export default function OutputSheet({ open, onClose, item, blob, info, edits, onSaved }: Props) {
+export default function OutputSheet({
+  open,
+  onClose,
+  item,
+  blob,
+  info,
+  edits,
+  onDelivered,
+}: Props) {
   const [formats, setFormats] = useState<OutFormat[]>(['jpeg', 'png']);
   const [options, setOptions] = useState<OutputOptions>(() =>
     defaultOptions(defaultFormat(info.format, ['jpeg', 'png'])),
@@ -110,7 +124,13 @@ export default function OutputSheet({ open, onClose, item, blob, info, edits, on
     setOptions(next);
   }
 
-  async function run(kind: Task, keep: (result: Result, name: string) => Promise<unknown>) {
+  function report(kind: Task, error: unknown) {
+    // A failed estimate is already shown in its own words; an aborted one was replaced.
+    if (['ImageError', 'AbortError'].includes((error as Error).name)) return;
+    setProblem(errorMessage(error, FAILED[kind]));
+  }
+
+  async function run(kind: Task, keep: (result: Result, name: string) => unknown) {
     if (task) return;
     setTask(kind);
     setProblem('');
@@ -119,19 +139,7 @@ export default function OutputSheet({ open, onClose, item, blob, info, edits, on
       const wanted = await ready();
       await keep(wanted, (edited ? editedName : convertedName)(item.name, current.format));
     } catch (error) {
-      // A failed estimate is already shown in its own words; an aborted one was replaced.
-      if (!['ImageError', 'AbortError'].includes((error as Error).name)) {
-        setProblem(
-          errorMessage(
-            error,
-            kind === 'save'
-              ? 'Could not save. Try again.'
-              : kind === 'share'
-                ? 'Could not share. Use Export instead.'
-                : 'Could not export. Try again.',
-          ),
-        );
-      }
+      report(kind, error);
     } finally {
       setTask(undefined);
     }
@@ -141,9 +149,9 @@ export default function OutputSheet({ open, onClose, item, blob, info, edits, on
     run('save', async (wanted) => {
       const created = await saveBeside(item, wanted.blob, current.format, edited);
       toast('Saved');
+      onDelivered?.(edits);
       // Whoever left meanwhile stays where they went.
       if (!shown.current) return;
-      onSaved?.();
       onClose();
       // The result takes the place of the screen it was made on; Back still leads out of it.
       navigate(itemHref(created), { replace: true, state: history.state });
@@ -151,8 +159,15 @@ export default function OutputSheet({ open, onClose, item, blob, info, edits, on
   const send = (mode: 'save' | 'share') => () => {
     // Sharing needs the tap itself, which a wait for the result would use up.
     if (busy) return;
-    void run(mode === 'save' ? 'export' : 'share', async (wanted, name) => {
-      if (await deliver(wanted.blob, name, mode)) onClose();
+    const kind = mode === 'save' ? 'export' : 'share';
+    void run(kind, (wanted, name) => {
+      const sent = deliver(wanted.blob, name, mode).then((done) => {
+        if (!done) return;
+        onDelivered?.(edits);
+        onClose();
+      });
+      // A share sheet that never answers does not hold this one.
+      return mode === 'save' ? sent : void sent.catch((error) => report(kind, error));
     });
   };
 
@@ -180,11 +195,11 @@ export default function OutputSheet({ open, onClose, item, blob, info, edits, on
             ) : (
               <>
                 <p className="flex items-center gap-2 font-semibold tabular-nums">
-                  <span className="font-normal text-text-2">{formatSize(blob.size)}</span>
+                  <span className="font-normal text-text-2">{formatBytes(blob.size)}</span>
                   <Arrow />
                   {result ? (
                     <span className={`transition-opacity ${busy ? 'opacity-40' : ''}`}>
-                      {formatSize(result.blob.size)}
+                      {formatBytes(result.blob.size)}
                     </span>
                   ) : (
                     !busy && <span className="text-text-3">–</span>
@@ -209,7 +224,7 @@ export default function OutputSheet({ open, onClose, item, blob, info, edits, on
                 </p>
                 {limited && (
                   <p className="min-h-5 text-sm text-text-2">
-                    {limitNote(result, made?.output ?? null)}
+                    {limitNote(result, made?.output ?? null, resized)}
                   </p>
                 )}
                 {info.animated && <p className="text-sm text-text-2">{FIRST_FRAME}</p>}

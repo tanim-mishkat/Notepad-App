@@ -5,12 +5,12 @@ import {
   defaultOptions,
   convertedName,
   editedName,
-  formatSize,
   limitBytes,
   limitLabel,
   limitNote,
   LIMITS,
   toOutput,
+  wholeNumber,
   type OutputOptions,
 } from './output';
 
@@ -56,6 +56,40 @@ describe('toOutput', () => {
     }
     expect(limitBytes(options({ limit: 'custom', customKb: '12' }))).toBe(12_000);
     expect(limitBytes(options())).toBeUndefined();
+    // Read as the field reads it, whatever is handed over.
+    expect(limitBytes(options({ limit: 'custom', customKb: '1,500' }))).toBe(1_500_000);
+    expect(limitBytes(options({ limit: 'custom', customKb: '100.500' }))).toBe(100_000);
+  });
+});
+
+describe('wholeNumber', () => {
+  it('reads groups of thousands as one number and drops a fraction', () => {
+    expect(['12,000', '12.000', '12 000 px', '1,234.56', '1.234,56'].map(wholeNumber)).toEqual([
+      '12000',
+      '12000',
+      '12000',
+      '1234',
+      '1234',
+    ]);
+    expect(['100.5', '99,5', '0.75', 'abc', ''].map(wholeNumber)).toEqual([
+      '100',
+      '99',
+      '0',
+      '',
+      '',
+    ]);
+  });
+
+  it('does not make another number of one that is too long', () => {
+    // Too long for groups, so the mark is a decimal one.
+    expect(wholeNumber('100.500')).toBe('100');
+    expect(wholeNumber('250,000')).toBe('250');
+    // Groups beyond doubt: the most the field takes.
+    expect(wholeNumber('1,234,567')).toBe('99999');
+    expect(wholeNumber('1.234.567,89')).toBe('99999');
+    // Typing past the end adds nothing.
+    expect(wholeNumber('123456')).toBe('12345');
+    expect(wholeNumber('123456789')).toBe('12345');
   });
 });
 
@@ -83,22 +117,6 @@ describe('defaultFormat', () => {
   });
 });
 
-describe('formatSize', () => {
-  it('counts as the limits do and never rounds up, so under a limit reads under it', () => {
-    expect(formatSize(0)).toBe('0 B');
-    expect(formatSize(999)).toBe('999 B');
-    expect(formatSize(1000)).toBe('1 KB');
-    expect(formatSize(1499)).toBe('1.4 KB');
-    expect(formatSize(497_961)).toBe('497 KB');
-    expect(formatSize(499_999)).toBe('499 KB');
-    expect(formatSize(500_000)).toBe('500 KB');
-    expect(formatSize(999_999)).toBe('999 KB');
-    expect(formatSize(1_000_000)).toBe('1 MB');
-    expect(formatSize(3_456_789)).toBe('3.4 MB');
-    expect(formatSize(250_000_000)).toBe('250 MB');
-  });
-});
-
 describe('names', () => {
   it('marks an edited copy and takes the extension of its format', () => {
     expect(editedName('photo.png', 'jpeg')).toBe('photo (edited).jpg');
@@ -123,21 +141,32 @@ describe('names', () => {
     expect(convertedName('scan.JPEG', 'jpeg')).toBe('scan.jpg');
     expect(convertedName('photo (edited).jpg', 'avif')).toBe('photo (edited).avif');
   });
+
+  it('knows JPEG under its rarer names', () => {
+    expect(convertedName('photo.jfif', 'jpeg')).toBe('photo.jpg');
+    expect(convertedName('scan.JPE', 'png')).toBe('scan.png');
+    expect(editedName('photo.jfif', 'webp')).toBe('photo (edited).webp');
+  });
 });
 
 describe('limitNote', () => {
   it('says nothing about a result that is what was asked for', () => {
-    expect(limitNote(result(100), { format: 'jpeg', quality: 0.8 })).toBeUndefined();
-    expect(limitNote(result(100), { format: 'jpeg', maxBytes: 100 })).toBeUndefined();
-    expect(limitNote(undefined, null)).toBeUndefined();
+    expect(limitNote(result(100), { format: 'jpeg', quality: 0.8 }, false)).toBeUndefined();
+    expect(limitNote(result(100), { format: 'jpeg', maxBytes: 100 }, false)).toBeUndefined();
+    expect(limitNote(undefined, null, false)).toBeUndefined();
   });
 
-  it('says when a limit made the picture smaller, or could not be met', () => {
-    expect(limitNote(result(100, true), { format: 'jpeg', maxBytes: 100 })).toBe(
-      'Made smaller to fit.',
-    );
-    expect(limitNote(result(2048, true), { format: 'png', maxBytes: 1000 })).toBe(
-      'Cannot get under 1 KB.',
-    );
+  it('says when a limit could not be met, whatever else is shown', () => {
+    for (const sizeShown of [true, false]) {
+      expect(limitNote(result(2048, true), { format: 'png', maxBytes: 1000 }, sizeShown)).toBe(
+        'Cannot get under 1 KB.',
+      );
+    }
+  });
+
+  it('says that a limit made the picture smaller only where the sizes do not', () => {
+    const output = { format: 'jpeg', maxBytes: 100 } as const;
+    expect(limitNote(result(100, true), output, false)).toBe('Made smaller to fit.');
+    expect(limitNote(result(100, true), output, true)).toBeUndefined();
   });
 });

@@ -36,12 +36,14 @@ export function useEstimate(blob: Blob, edits: Edits, output: Output | null, act
   const editsKey = JSON.stringify(edits);
   const key = active && output ? JSON.stringify([edits, output]) : '';
 
-  // A failure is not kept past closing: opening again tries again.
-  if (!key && settled?.status === 'failed') setSettled(undefined);
+  const current = settled?.blob === blob && settled.key === key ? settled : undefined;
+  // A failure is not kept past another choice or closing: asking again tries again.
+  if (settled?.status === 'failed' && !current) setSettled(undefined);
+  const done = current?.status === 'done';
 
   useEffect(() => {
-    // The same choice again needs no second run.
-    if (!key || (run.current?.key === key && run.current.blob === blob)) return;
+    // A result still in hand is not made a second time.
+    if (!key || done) return;
     const controller = new AbortController();
     const { signal } = controller;
     const [nextEdits, nextOutput] = JSON.parse(key) as [Edits, Output];
@@ -67,19 +69,15 @@ export function useEstimate(blob: Blob, edits: Edits, output: Output | null, act
       },
       (error: ImageError) => {
         if (signal.aborted) return;
-        // Only a result is worth keeping; a failure is run again when asked again.
-        if (run.current === mine) run.current = undefined;
         setSettled({ ...base, status: 'failed', error });
       },
     );
     return () => {
-      controller.abort();
-      // A finished run stays, to be shown and saved again without a second encode.
-      if (!finished && run.current === mine) run.current = undefined;
+      if (run.current === mine) run.current = undefined;
+      if (!finished) controller.abort();
     };
-  }, [blob, key]);
+  }, [blob, key, done]);
 
-  const current = settled?.blob === blob && settled.key === key ? settled : undefined;
   const estimate: Estimate = !key ? { status: 'idle' } : (current ?? { status: 'busy' });
   /** The last result of these edits, to stay in view while the next one is made. */
   const held: Made | undefined =
@@ -87,11 +85,13 @@ export function useEstimate(blob: Blob, edits: Edits, output: Output | null, act
       ? settled
       : undefined;
 
-  /** The run of what is chosen now, finished or not. Rejects if it failed or there is none. */
+  /** What is chosen now, made or being made. Rejects if it failed or there is none. */
   const ready = () =>
-    run.current?.key === key && run.current.blob === blob && key
-      ? run.current.result
-      : Promise.reject(new Error('Nothing to save'));
+    current?.status === 'done'
+      ? Promise.resolve(current.result)
+      : key && run.current?.key === key && run.current.blob === blob
+        ? run.current.result
+        : Promise.reject(new Error('Nothing to save'));
 
   return { estimate, held, ready };
 }

@@ -10,6 +10,7 @@ import { useToast } from '../../ui/toast';
 import type * as Engine from './engine';
 import { ImageError, outputSize, type Edits } from './engine';
 import ImageScreen from './ImageScreen';
+import { wantedDraft } from './drafts';
 import { wholeNumber } from './output';
 
 const engine = vi.hoisted(() => ({
@@ -423,6 +424,83 @@ describe('the picture and its tools', () => {
     await trashItems([gone.item.id]);
     gone.unmount();
     await quiet();
+
+    // Deleted from its own page, where its edits could not come back either.
+    const here = await openImage();
+    history.replaceState(null, '', `/open/${here.item.id}`);
+    await tools();
+    press('Rotate');
+    await trashItems([here.item.id]);
+    here.unmount();
+    await quiet();
+  });
+
+  it('counts a crop still being made as made, and brings it back applied', async () => {
+    const first = await openImage();
+    await tools();
+    press('Crop');
+    // Opened and left as it is, a crop is no edit.
+    first.unmount();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(useToast.getState().current).toBeNull();
+
+    const second = render(<Host item={first.item} />);
+    await tools();
+    press('Crop');
+    fireEvent.keyDown(button('Left edge'), { key: 'ArrowRight' });
+    expect(screen.getByText('396 × 300')).toBeDefined();
+    second.unmount();
+    await waitFor(() => expect(useToast.getState().current?.message).toBe('Edits discarded'));
+    act(() => useToast.getState().current!.action!.run());
+
+    render(<Host item={first.item} />);
+    await tools();
+    expect(screen.getByText('396 × 300')).toBeDefined();
+    // Applied, as one step that can be taken back.
+    expect(screen.queryByRole('group', { name: 'Crop area' })).toBeNull();
+    press('Undo');
+    expect(screen.getByText('400 × 300')).toBeDefined();
+  });
+
+  it('offers no Undo where there is nothing to go back to', async () => {
+    // The picture breaks under its edits, on its own page.
+    const broken = await openImage();
+    history.replaceState(null, '', `/open/${broken.item.id}`);
+    await tools();
+    press('Rotate');
+    fireEvent.error(screen.getByRole('img', { name: 'photo.jpg' }));
+    await screen.findByRole('alert');
+    await waitFor(() => expect(useToast.getState().current?.message).toBe('Edits discarded'));
+    expect(useToast.getState().current!.action).toBeUndefined();
+    expect(wantedDraft(broken.item.id, SOURCE, { size: 14, type: 'image/jpeg' })).toBeUndefined();
+    broken.unmount();
+
+    // Deleted between leaving and Undo: the edits do not wait for it to come back.
+    history.replaceState(null, '', '/');
+    const gone = await openImage();
+    await tools();
+    press('Rotate');
+    gone.unmount();
+    await waitFor(() => expect(useToast.getState().current?.action).toBeDefined());
+    await trashItems([gone.item.id]);
+    act(() => useToast.getState().current!.action!.run());
+    await waitFor(() =>
+      expect(wantedDraft(gone.item.id, SOURCE, { size: 14, type: 'image/jpeg' })).toBeUndefined(),
+    );
+  });
+
+  it('brings edits back only to the bytes they were made on', async () => {
+    const first = await openImage();
+    await tools();
+    press('Rotate');
+    first.unmount();
+    await waitFor(() => expect(useToast.getState().current?.action).toBeDefined());
+    act(() => useToast.getState().current!.action!.run());
+    expect(wantedDraft(first.item.id, SOURCE, { size: 14, type: 'image/jpeg' })).toBeDefined();
+    expect(wantedDraft(first.item.id, SOURCE, { size: 15, type: 'image/jpeg' })).toBeUndefined();
+    expect(
+      wantedDraft(first.item.id, { width: 300, height: 400 }, { size: 14, type: 'image/jpeg' }),
+    ).toBeUndefined();
   });
 
   it('frees the picture when it goes', async () => {
@@ -581,8 +659,9 @@ describe('the output sheet', () => {
     expect(sheet().getByRole('img', { name: 'Working' })).toBeDefined();
     expect(sheet().getByText('Auto')).toBeDefined();
     await waitFor(() => expect(status().textContent).toContain('2 KB'), settled);
+    // The two sizes say that it was made smaller; no sentence says it again.
     expect(status().textContent).toContain('400 × 300to200 × 150');
-    expect(sheet().getByText('Made smaller to fit.')).toBeDefined();
+    expect(sheet().queryByText('Made smaller to fit.')).toBeNull();
     // The quality the engine settled on.
     expect(sheet().getByText('55')).toBeDefined();
 
@@ -590,8 +669,8 @@ describe('the output sheet', () => {
     fireEvent.change(sheet().getByRole('textbox', { name: 'Limit in kilobytes' }), {
       target: { value: '1' },
     });
-    // What the last limit did is still said, with its quality, until this one has an answer.
-    expect(sheet().getByText('Made smaller to fit.')).toBeDefined();
+    // What the last limit did is still shown, with its quality, until this one has an answer.
+    expect(status().textContent).toContain('400 × 300to200 × 150');
     expect(sheet().getByText('55')).toBeDefined();
     await waitFor(() => expect(sheet().getByText('Cannot get under 1 KB.')).toBeDefined(), settled);
   });
@@ -602,12 +681,14 @@ describe('the output sheet', () => {
     press('Flip horizontal');
     // Reached from inside the app, as from a folder.
     history.replaceState({ inApp: true }, '', '/');
+    const entries = history.length;
     pressSave();
     await waitFor(() => expect(sheet().getByRole('status').textContent).toContain('6 B'));
     fireEvent.click(sheet().getByRole('button', { name: 'Save' }));
 
     await waitFor(() => expect(location.pathname).toMatch(/^\/open\//));
     // The copy took the picture's place in history: Back goes where it went before.
+    expect(history.length).toBe(entries);
     expect(history.state).toEqual({ inApp: true });
     const created = (await getItem(location.pathname.split('/')[2]!))!;
     expect(created).toMatchObject({
@@ -770,6 +851,104 @@ describe('the output sheet', () => {
     expect(platform.shareFile.mock.calls[0]![1]).toBe('photo (edited).jpg');
     // Nothing was added to the app.
     expect(location.pathname).toBe('/');
+  });
+
+  it.each(['Export', 'Share'])(
+    'does not call edits discarded that left by %s, only ones made after',
+    async (way) => {
+      const first = await openImage();
+      await tools();
+      press('Rotate');
+      pressSave();
+      await waitFor(() => expect(sheet().getByRole('status').textContent).toContain('6 B'));
+      fireEvent.click(sheet().getByRole('button', { name: way }));
+      await waitFor(() => expect(document.querySelector('dialog[open]')).toBeNull());
+      const sent = way === 'Export' ? 'Saved' : 'Shared';
+      expect(useToast.getState().current?.message).toBe(sent);
+      first.unmount();
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(useToast.getState().current?.message).toBe(sent);
+
+      // The same again, with a step after the file went out: that step is lost.
+      const second = await openImage();
+      await tools();
+      press('Rotate');
+      pressSave();
+      await waitFor(() => expect(sheet().getByRole('status').textContent).toContain('6 B'));
+      fireEvent.click(sheet().getByRole('button', { name: way }));
+      await waitFor(() => expect(document.querySelector('dialog[open]')).toBeNull());
+      press('Flip vertical');
+      second.unmount();
+      await waitFor(() => expect(useToast.getState().current?.message).toBe('Edits discarded'));
+    },
+  );
+
+  it('keeps quiet about edits whose copy was written after the sheet was closed', async () => {
+    let write!: () => void;
+    const { unmount } = await openImage();
+    await tools();
+    press('Rotate');
+    pressSave();
+    await waitFor(() => expect(sheet().getByRole('status').textContent).toContain('6 B'));
+    store.createItem.mockImplementationOnce(async (input) => {
+      await new Promise<void>((resolve) => (write = resolve));
+      return (store.real as typeof createItem)(input);
+    });
+    fireEvent.click(sheet().getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(write).toBeDefined());
+    act(() => document.querySelector<HTMLDialogElement>('dialog[open]')!.close());
+
+    write();
+    await waitFor(() => expect(useToast.getState().current?.message).toBe('Saved'));
+    // Still on the picture, which the closed sheet did not leave.
+    expect(location.pathname).toBe('/');
+    unmount();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(useToast.getState().current?.message).toBe('Saved');
+  });
+
+  it('is not held by a share that never answers', async () => {
+    platform.shareFile.mockReturnValue(never());
+    await openImage();
+    await tools();
+    pressSave();
+    await waitFor(() => expect(sheet().getByRole('status').textContent).toContain('6 B'));
+    fireEvent.click(sheet().getByRole('button', { name: 'Share' }));
+    await waitFor(() => expect(platform.shareFile).toHaveBeenCalledTimes(1));
+
+    const share = sheet().getByRole('button', { name: 'Share' });
+    await waitFor(() => expect(share.getAttribute('aria-busy')).toBeNull());
+    expect((sheet().getByRole('radio', { name: 'PNG' }) as HTMLButtonElement).disabled).toBe(false);
+    fireEvent.click(sheet().getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(location.pathname).toMatch(/^\/open\//));
+  });
+
+  it('says so when sharing fails, though nothing waited for it', async () => {
+    platform.shareFile.mockRejectedValue(new Error('no'));
+    await openImage();
+    await tools();
+    pressSave();
+    await waitFor(() => expect(sheet().getByRole('status').textContent).toContain('6 B'));
+    fireEvent.click(sheet().getByRole('button', { name: 'Share' }));
+    expect((await sheet().findByRole('alert')).textContent).toBe(
+      'Could not share. Use Export instead.',
+    );
+  });
+
+  it('shares a result it is showing again at once, without making it again', async () => {
+    await openImage();
+    await tools();
+    pressSave();
+    await waitFor(() => expect(sheet().getByRole('status').textContent).toContain('6 B'));
+    choose('WebP');
+    choose('JPEG');
+    const share = sheet().getByRole('button', { name: 'Share' });
+    expect(share.getAttribute('aria-disabled')).toBeNull();
+    fireEvent.click(share);
+    // Within the tap: no timer, no encode.
+    await act(async () => {});
+    expect(platform.shareFile).toHaveBeenCalledTimes(1);
+    expect(engine.processImage).toHaveBeenCalledTimes(1);
   });
 
   it('says why an estimate failed and offers nothing to save', async () => {

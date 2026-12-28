@@ -22,6 +22,7 @@ import {
 import { createPortal } from 'react-dom';
 import { navigate } from 'wouter/use-browser-location';
 import FileSummary from '../../app/FileSummary';
+import { formatBytes } from '../../app/format';
 import WithBlob from '../../app/WithBlob';
 import { getItem, type Item } from '../../db';
 import { exportItem, itemHref } from '../../files/actions';
@@ -45,6 +46,7 @@ import {
   isUntouched,
   naturalSize,
   ratioRect,
+  sameEdits,
   toSource,
   viewSize,
   wholeRect,
@@ -55,7 +57,6 @@ import {
 } from './edits';
 import { ImageError, outputSize, probe, type Edits, type ImageInfo } from './engine';
 import './image.css';
-import { formatSize } from './output';
 import OutputSheet from './OutputSheet';
 import Picture from './Picture';
 import ResizeForm from './ResizeForm';
@@ -76,25 +77,32 @@ function blobId(blob: Blob) {
   return blobIds.get(blob)!;
 }
 
+const isLive = (id: string) =>
+  getItem(id).then(
+    (now) => !!now && now.trashedAt === null,
+    () => false,
+  );
+
 /**
  * Edits that are left unsaved are not lost without a word: they are kept for the session,
  * and the toast brings the picture back with them.
  */
-function leaveWith(item: Item, state: EditState) {
-  void getItem(item.id)
-    .catch(() => undefined)
-    .then((now) => {
-      // A picture that was deleted has its own Undo.
-      if (!now || now.trashedAt !== null) return;
-      leaveDraft(item.id, state);
-      toast('Edits discarded', {
-        label: 'Undo',
-        run: () => {
-          wantDraft(item.id);
-          navigate(itemHref(item), { state: { inApp: true } });
-        },
-      });
-    });
+async function leaveWith(item: Item, state: EditState, blob: Blob) {
+  const stayed = location.pathname === itemHref(item);
+  // A picture that was deleted has its own Undo.
+  if (!(await isLive(item.id))) return;
+  // Still on its page, the picture broke or was replaced: there is nothing to bring back.
+  if (stayed) return toast('Edits discarded');
+  leaveDraft(item.id, state, blob);
+  toast('Edits discarded', {
+    label: 'Undo',
+    run: () => {
+      wantDraft(item.id);
+      navigate(itemHref(item), { state: { inApp: true } });
+      // Wanted by the screen this opens only: a picture deleted meanwhile does not keep it.
+      void isLive(item.id).then((live) => live || dropDraft(item.id));
+    },
+  });
 }
 
 /** Follows an element's size. Stays at zero where nothing is laid out. */
@@ -151,7 +159,7 @@ function Editor({ item, blob, info, onBroken }: EditorProps) {
   const [state, dispatch] = useReducer(
     editReducer,
     { width: info.width, height: info.height },
-    (size) => wantedDraft(item.id, size) ?? initialEdits(size),
+    (size) => wantedDraft(item.id, size, blob) ?? initialEdits(size),
   );
   const { source, edits, scale, past } = state;
   const [crop, setCrop] = useState<{ rect: Rect; ratio: RatioKey } | null>(null);
@@ -164,24 +172,6 @@ function Editor({ item, blob, info, onBroken }: EditorProps) {
   const [stageRef, stage, stageElement] = useSize();
   const tools = useRef<HTMLDivElement>(null);
   const cropping = crop !== null;
-
-  // What the screen is left with, for the handlers and the goodbye below.
-  const latest = useRef({ item, state, here: false, saved: false });
-  useEffect(() => {
-    Object.assign(latest.current, { item, state });
-  });
-  useEffect(() => {
-    const now = latest.current;
-    now.here = true;
-    dropDraft(now.item.id);
-    return () => {
-      now.here = false;
-      // Development mounts twice: only a screen that stays gone was left.
-      queueMicrotask(() => {
-        if (!now.here && !now.saved && !isUntouched(now.state)) leaveWith(now.item, now.state);
-      });
-    };
-  }, []);
 
   const canUndo = past.length > 0;
 
@@ -211,6 +201,37 @@ function Editor({ item, blob, info, onBroken }: EditorProps) {
     setCrop(null);
   };
   useDismissable(cropping, () => endCrop(false));
+
+  // What the screen is left with, for the handlers and the goodbye below. A crop still being
+  // made counts as made: brought back, it is applied.
+  const leaving = crop ? editReducer(state, { type: 'crop', rect: withCrop(crop).rect }) : state;
+  const latest = useRef({
+    item,
+    blob,
+    state,
+    leaving,
+    here: false,
+    delivered: undefined as Edits | undefined,
+  });
+  useEffect(() => {
+    Object.assign(latest.current, { item, blob, state, leaving });
+  });
+  useEffect(() => {
+    const now = latest.current;
+    now.here = true;
+    dropDraft(now.item.id);
+    return () => {
+      now.here = false;
+      // Development mounts twice: only a screen that stays gone was left.
+      queueMicrotask(() => {
+        const { leaving, delivered } = now;
+        // What was saved, exported or shared as it is now was not discarded.
+        const kept = delivered && sameEdits(leaving.edits, delivered);
+        if (!now.here && !kept && !isUntouched(leaving))
+          void leaveWith(now.item, leaving, now.blob);
+      });
+    };
+  }, []);
 
   // Focus follows the mode: into the crop, and back to the tool that opened it.
   const wasCropping = useRef(false);
@@ -251,7 +272,7 @@ function Editor({ item, blob, info, onBroken }: EditorProps) {
     width: Math.max(0, stage.width - 2 * inset),
     height: Math.max(0, stage.height - 2 * inset),
   });
-  const size = outputSize(source, crop ? withCrop(crop).edits : edits);
+  const size = outputSize(source, leaving.edits);
   const untouched = isUntouched(state);
 
   const TOOLS: { label: string; icon: LucideIcon; run: () => void; popup?: boolean }[] = [
@@ -348,13 +369,13 @@ function Editor({ item, blob, info, onBroken }: EditorProps) {
         {/* Not live: it changes with every step of a drag. Steps are said above, when they end. */}
         <p className="truncate px-4 py-2 text-center text-sm text-text-2 tabular-nums md:order-2 md:ml-auto md:px-2 md:py-0">
           <span>{dimensions(size)}</span>
-          {!crop && untouched && ` · ${formatSize(blob.size)}`}
+          {!crop && untouched && ` · ${formatBytes(blob.size)}`}
         </p>
         {crop ? (
           <div className={`${ROW} flex flex-col gap-2 p-2`}>
             <Segmented
               label="Ratio"
-              className="md:order-1 md:w-fit"
+              className="md:order-1 md:w-88"
               value={crop.ratio}
               options={options}
               onChange={(value) => {
@@ -439,8 +460,8 @@ function Editor({ item, blob, info, onBroken }: EditorProps) {
           blob={blob}
           info={info}
           edits={edits}
-          onSaved={() => {
-            latest.current.saved = true;
+          onDelivered={(sent) => {
+            latest.current.delivered = sent;
           }}
         />
       )}
@@ -455,7 +476,7 @@ function Problem({ item, message }: { item: Item; message: string }) {
     <div className="flex flex-1 flex-col items-center justify-center gap-3 p-4 text-center">
       <KindGlyph kind="image" />
       <p className="max-w-full font-medium [overflow-wrap:anywhere]">{item.name}</p>
-      <p className="text-sm text-text-3 tabular-nums">{formatSize(item.size)}</p>
+      <p className="text-sm text-text-3 tabular-nums">{formatBytes(item.size)}</p>
       <ErrorText>{message}.</ErrorText>
       <div className="mt-3 flex gap-3">
         <Button onClick={() => once(() => exportItem(item.id, 'share'))}>Share</Button>

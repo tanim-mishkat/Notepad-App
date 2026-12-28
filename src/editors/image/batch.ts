@@ -4,8 +4,7 @@ import { getBlob, MAX_UPLOAD_BYTES, type Item } from '../../db';
 import { errorMessage, isQuotaError } from '../../files/errors';
 import { isSyncConfigured } from '../../sync/config';
 import { withinSide } from './edits';
-import { probe, processImage, type Edits, type Output } from './engine';
-import { isAnimated, sniff, SNIFF_BYTES } from './engine/sniff';
+import { isAnimated, probe, processImage, type Edits, type Output } from './engine';
 import { saveBeside } from './save';
 
 export interface BatchOptions {
@@ -51,17 +50,9 @@ async function read(item: Item): Promise<Blob> {
 export async function countAnimated(items: Item[]): Promise<number> {
   let count = 0;
   for (const item of imagesOf(items)) {
-    try {
-      const blob = await getBlob(item.id);
-      if (!blob) continue;
-      const head = new Uint8Array(await blob.slice(0, SNIFF_BYTES).arrayBuffer());
-      const format = sniff(head);
-      // GIF frames can be anywhere in the file.
-      const bytes = format === 'gif' ? new Uint8Array(await blob.arrayBuffer()) : head;
-      if (format && isAnimated(bytes, format)) count++;
-    } catch {
-      // Unreadable here is reported by the run itself.
-    }
+    // What cannot be read here is reported by the run itself.
+    const blob = await getBlob(item.id).catch(() => undefined);
+    if (blob && (await isAnimated(blob))) count++;
   }
   return count;
 }

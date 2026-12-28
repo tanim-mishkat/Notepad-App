@@ -18,8 +18,9 @@ const STEPS: Record<string, number> = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: 
 
 /**
  * One choice out of a few, as one track divided by hairlines. The chosen part takes the
- * colour of the file kind it is in, and the plain inverse outside any. A radio group: one
- * tab stop, arrows choose.
+ * colour of the file kind it is in, and the plain inverse outside any, where the focus ring
+ * is drawn in the inverse's own text colour to show on it. A radio group: one tab stop,
+ * arrows choose.
  */
 export default function Segmented<T extends string | number | null>({
   label,
@@ -58,7 +59,7 @@ export default function Segmented<T extends string | number | null>({
           disabled={disabled}
           tabIndex={index === Math.max(current, 0) ? 0 : -1}
           onClick={() => onChange(option.value)}
-          className="min-h-11 min-w-0 truncate border-l border-line px-1 text-sm font-medium text-text-2 tabular-nums transition-colors first:border-l-0 hover:bg-surface-2 focus-visible:-outline-offset-2 disabled:pointer-events-none disabled:opacity-40 aria-checked:bg-inverse aria-checked:text-inverse-text in-data-kind:aria-checked:bg-accent/15 in-data-kind:aria-checked:text-accent max-[21rem]:text-xs md:px-3"
+          className="min-h-11 min-w-0 truncate border-l border-line px-1 text-sm font-medium text-text-2 tabular-nums transition-colors first:border-l-0 hover:bg-surface-2 focus-visible:-outline-offset-2 disabled:pointer-events-none disabled:opacity-40 aria-checked:bg-inverse aria-checked:text-inverse-text aria-checked:focus-visible:-outline-offset-4 aria-checked:focus-visible:outline-inverse-text in-data-kind:aria-checked:bg-accent/15 in-data-kind:aria-checked:text-accent in-data-kind:aria-checked:focus-visible:-outline-offset-2 in-data-kind:aria-checked:focus-visible:outline-accent max-[21rem]:text-xs"
         >
           {option.label}
         </button>

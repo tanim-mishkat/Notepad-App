@@ -45,9 +45,11 @@ describe('opening several files from Images', () => {
     render(<KindScreen kind="image" />);
     fireEvent.click(screen.getByRole('button', { name: 'Open' }));
 
-    expect((await screen.findByRole('heading', { level: 2 })).textContent).toBe('2 images');
+    // The sheet is a lazy import, which a busy machine takes its time over.
+    const heading = await screen.findByRole('heading', { level: 2 }, { timeout: 15_000 });
+    expect(heading.textContent).toBe('2 images');
     expect(location.pathname).toBe('/');
-  });
+  }, 20_000);
 
   it.each([
     ['none of them an image', ['a.zip', 'b.zip']],

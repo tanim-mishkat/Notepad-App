@@ -1,5 +1,5 @@
 import 'fake-indexeddb/auto';
-import { act, cleanup, fireEvent, render, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { Blob as NodeBlob } from 'node:buffer';
 import { useState } from 'react';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -44,7 +44,12 @@ afterEach(cleanup);
 
 function Host({ items }: { items: Item[] }) {
   const [open, setOpen] = useState(true);
-  return <BatchSheet open={open} items={items} onClose={() => setOpen(false)} onDone={done} />;
+  return (
+    <>
+      <button onClick={() => setOpen(true)}>Open again</button>
+      <BatchSheet open={open} items={items} onClose={() => setOpen(false)} onDone={done} />
+    </>
+  );
 }
 
 async function openBatch(names = ['a.jpg', 'b.png', 'c.heic']) {
@@ -158,8 +163,8 @@ describe('BatchSheet', () => {
     expect(sheet().queryByRole('button', { name: 'Convert', hidden: true })).toBeNull();
 
     press('Cancel');
-    expect(open()).toBe(false);
-    await waitFor(() => expect(useToast.getState().current?.message).toBe('1 of 3 saved'));
+    await waitFor(() => expect(open()).toBe(false));
+    expect(useToast.getState().current?.message).toBe('1 of 3 saved');
     expect(engine.processImage).toHaveBeenCalledTimes(2);
     expect(await names()).toEqual(['a 2.jpg', 'a.jpg', 'b.png', 'c.heic', 'Plan']);
     // Stopped, not done: whoever chose these images still has them chosen.
@@ -181,6 +186,28 @@ describe('BatchSheet', () => {
     await waitFor(() => expect(heading()).toBe('3 images'));
     expect(useToast.getState().current).toBeNull();
     expect(done).not.toHaveBeenCalled();
+  });
+
+  it('still says what had failed when it is stopped', async () => {
+    engine.processImage
+      .mockRejectedValueOnce(new ImageError('unsupported'))
+      .mockImplementationOnce(() => new Promise(() => {}));
+    await openBatch();
+    press('Convert');
+    await waitFor(() => expect(heading()).toBe('2 of 3'));
+
+    press('Cancel');
+    await waitFor(() => expect(heading()).toBe('0 of 3 saved'));
+    expect(sheet().getAllByRole('listitem', { hidden: true })[0]!.textContent).toBe(
+      'a.jpgImage format not supported on this device.',
+    );
+    expect(open()).toBe(true);
+    // Stopped, not done: the images are still chosen, and the form is there the next time.
+    expect(done).not.toHaveBeenCalled();
+    press('Done');
+    expect(open()).toBe(false);
+    fireEvent.click(screen.getByRole('button', { name: 'Open again', hidden: true }));
+    expect(heading()).toBe('3 images');
   });
 
   it('ends its run when it is taken away', async () => {
