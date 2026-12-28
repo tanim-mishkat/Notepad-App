@@ -1,5 +1,5 @@
 import { db, withParentKey, type ItemRow, type SyncedItem } from './db';
-import { clearDrafts } from './draftStore';
+import { clearDraftsOf } from './draftStore';
 import { baseName, extOf, kindFromFile } from './kinds';
 import { decodeText } from './text';
 import type { Item, ItemPatch, Kind, NewItem, SortKey } from './types';
@@ -93,7 +93,11 @@ export function createItem(input: NewItem): Promise<Item> {
 }
 
 /** `taken` lets a bulk caller read the folder's names only once. */
-async function insertItem(input: NewItem, taken?: Set<string>): Promise<Item> {
+async function insertItem(
+  input: NewItem,
+  taken?: Set<string>,
+  id: string = crypto.randomUUID(),
+): Promise<Item> {
   const { kind, parentId = null, blob } = input;
   const strayContent = input.content !== undefined && kind !== 'note';
   const strayBlob = blob && (kind === 'note' || kind === 'folder');
@@ -105,7 +109,7 @@ async function insertItem(input: NewItem, taken?: Set<string>): Promise<Item> {
     const now = Date.now();
     const name = input.name?.trim() || 'Untitled';
     const item = withParentKey<Item>({
-      id: crypto.randomUUID(),
+      id,
       parentId,
       kind,
       name: claimName(taken ?? (await takenNames(parentId)), name, kind),
@@ -154,18 +158,24 @@ export function updateItem(id: string, patch: ItemPatch): Promise<void> {
   });
 }
 
-/** A new note in `parentId`, or at the root when that folder is not live. */
-export function keepNote(name: string, parentId: string | null, content: string): Promise<Item> {
+/**
+ * A new note in `parentId`, or at the root when that folder is not live.
+ * With `id`, the note is created once: a second call returns what is there, even deleted.
+ */
+export function keepNote(
+  name: string,
+  parentId: string | null,
+  content: string,
+  id?: string,
+): Promise<Item> {
   return db.transaction('rw', db.items, db.blobs, async () => {
+    const existing = id === undefined ? undefined : await db.items.get(id);
+    if (existing) return existing;
     const parent = parentId === null ? undefined : await db.items.get(parentId);
     const live = parent && parent.kind === 'folder' && isLive(parent);
-    return insertItem({ kind: 'note', name, parentId: live ? parentId : null, content });
+    const input: NewItem = { kind: 'note', name, parentId: live ? parentId : null, content };
+    return insertItem(input, undefined, id);
   });
-}
-
-export async function hasNoteWithContent(content: string): Promise<boolean> {
-  const match = (item: Item) => item.kind === 'note' && exists(item) && item.content === content;
-  return (await db.items.filter(match).count()) > 0;
 }
 
 /**
@@ -306,7 +316,7 @@ export function deleteItemsForever(ids: string[]): Promise<void> {
       .modify((item) => void Object.assign(item, touched(item), gone));
     await db.blobs.bulkDelete(found);
     // The user chose to destroy these; unsaved text for them goes too.
-    clearDrafts(found);
+    clearDraftsOf(found);
   });
 }
 

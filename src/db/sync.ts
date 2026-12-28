@@ -1,4 +1,4 @@
-import { clearDrafts, draftIds } from './draftStore';
+import { resetDrafts } from './draftStore';
 import { db, withParentKey, type ItemRow, type SentVersion, type SyncedItem } from './db';
 import { fingerprint } from './fingerprint';
 import { createItem, getBlob, moveItems } from './items';
@@ -417,6 +417,6 @@ export function storeDownloadedBlob(
 export function clearLocalData(): Promise<void> {
   return db.transaction('rw', db.items, db.blobs, db.meta, async () => {
     await Promise.all([db.items.clear(), db.blobs.clear(), db.meta.clear()]);
-    clearDrafts(draftIds());
+    resetDrafts();
   });
 }

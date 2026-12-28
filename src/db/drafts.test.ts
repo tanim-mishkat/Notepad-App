@@ -2,12 +2,13 @@
 import 'fake-indexeddb/auto';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { db } from './db';
-import { resolveAllDrafts, resolveDraft } from './drafts';
-import { readDraft, writeDraft } from './draftStore';
+import { keepRecovered, resolveAllDrafts, resolveDraft } from './drafts';
+import { draftEpoch, draftKey, listDrafts, resetDrafts, writeDraft } from './draftStore';
 import {
   createItem,
   deleteItemsForever,
   getItem,
+  keepNote,
   listChildren,
   saveNoteContent,
   trashItems,
@@ -84,66 +85,128 @@ describe('saveNoteContent', () => {
   });
 });
 
-describe('resolveDraft', () => {
+describe('keepNote', () => {
+  it('creates a note with a given id only once', async () => {
+    const first = await keepNote('Copy', null, 'text', 'fixed-id');
+    const again = await keepNote('Copy', null, 'other text', 'fixed-id');
+    expect(again.id).toBe(first.id);
+    expect(await contentOf('fixed-id')).toBe('text');
+    expect(await names()).toEqual(['Copy']);
+  });
+});
+
+describe('drafts', () => {
+  /** Writes a draft the way a closed editor leaves it, and returns its reference. */
+  const leave = (noteId: string, text: string, base: string, editor = 'e1') => {
+    writeDraft(draftKey(noteId, editor), text, [base], `copy-${noteId}-${editor}`);
+    return listDrafts(noteId).find((ref) => ref.key === draftKey(noteId, editor))!;
+  };
+  const all = async () => (await listChildren(null)).map((item) => [item.name, item.content]);
+
   it('applies a draft typed against the stored text', async () => {
     const item = await note('one');
-    writeDraft(item.id, 'one two', ['one']);
-    await resolveDraft(item.id);
+    await resolveDraft(leave(item.id, 'one two', 'one'));
     expect(await contentOf(item.id)).toBe('one two');
-    expect(readDraft(item.id)).toBeNull();
+    expect(listDrafts()).toEqual([]);
     expect(await names()).toEqual(['Plan']);
   });
 
-  it('keeps the stored text and saves a stale draft beside it', async () => {
+  it('keeps the stored text and saves a stale draft beside it, once', async () => {
     const item = await note('newer text');
-    writeDraft(item.id, 'old draft', ['something else']);
-    await resolveDraft(item.id);
-    expect(await contentOf(item.id)).toBe('newer text');
-    const copy = (await listChildren(null)).find((other) => other.name === 'Plan (recovered)');
-    expect(copy?.content).toBe('old draft');
-    expect(readDraft(item.id)).toBeNull();
+    const ref = leave(item.id, 'old draft', 'something else');
+    // Two resolutions at once: launch recovery and a second tab.
+    await Promise.all([resolveDraft(ref), resolveDraft(ref)]);
+    expect(await all()).toEqual([
+      ['Plan', 'newer text'],
+      ['Plan (recovered)', 'old draft'],
+    ]);
+    expect(listDrafts()).toEqual([]);
   });
 
   it('drops a draft that is already saved', async () => {
     const item = await note('same');
-    writeDraft(item.id, 'same', ['older']);
-    await resolveDraft(item.id);
+    await resolveDraft(leave(item.id, 'same', 'older'));
     expect(await names()).toEqual(['Plan']);
-    expect(readDraft(item.id)).toBeNull();
+    expect(listDrafts()).toEqual([]);
   });
 
-  it('turns the draft of a vanished note into a new note, once', async () => {
-    writeDraft('gone-id', 'orphan text', ['x']);
-    await resolveDraft('gone-id');
-    writeDraft('gone-id', 'orphan text', ['x']);
-    await resolveDraft('gone-id');
-    const all = await listChildren(null);
-    expect(all.map((item) => [item.name, item.content])).toEqual([
-      ['Recovered note', 'orphan text'],
+  it('keeps a draft whose text happens to match an unrelated note', async () => {
+    const other = await note('Call Bob', 'Old');
+    await trashItems([other.id]);
+    const item = await note('newer text');
+    await resolveDraft(leave(item.id, 'Call Bob', 'something else'));
+    expect(await all()).toEqual([
+      ['Plan', 'newer text'],
+      ['Plan (recovered)', 'Call Bob'],
     ]);
   });
 
-  it('deleting a note forever discards its draft', async () => {
-    const item = await note('one');
-    writeDraft(item.id, 'one two', ['one']);
-    await deleteItemsForever([item.id]);
-    expect(readDraft(item.id)).toBeNull();
+  it('turns the draft of a vanished note into a new note, once', async () => {
+    await resolveDraft(leave('gone-id', 'orphan text', 'x'));
+    await resolveDraft(leave('gone-id', 'orphan text', 'x'));
+    expect(await all()).toEqual([['Recovered note', 'orphan text']]);
   });
 
-  it('resolveAllDrafts skips open editors and reports what is still waiting', async () => {
+  it('does not bring back a recovered note the user deleted', async () => {
+    await resolveDraft(leave('gone-id', 'orphan text', 'x'));
+    await deleteItemsForever(['copy-gone-id-e1']);
+    await resolveDraft(leave('gone-id', 'orphan text', 'x'));
+    expect(await all()).toEqual([]);
+  });
+
+  it('brings a recovered note up to date without losing what it held', async () => {
+    await keepRecovered('copy', 'first');
+    // The editor that wrote "first" knows it, so nothing else needs keeping.
+    await keepRecovered('copy', 'first, second', undefined, null, 'first');
+    expect(await all()).toEqual([['Recovered note', 'first, second']]);
+    // Anyone else cannot know, so the version there is kept too.
+    await keepRecovered('copy', 'third');
+    expect(await all()).toEqual([
+      ['Recovered note', 'third'],
+      ['Recovered note (conflict)', 'first, second'],
+    ]);
+  });
+
+  it('leaves a draft that was rewritten while it was being resolved', async () => {
+    const item = await note('one');
+    const ref = leave(item.id, 'one two', 'one');
+    leave(item.id, 'one two three', 'one');
+    await resolveDraft(ref);
+    expect(listDrafts(item.id).map((left) => left.draft.text)).toEqual(['one two three']);
+  });
+
+  it('deleting a note forever discards its drafts, and only its own', async () => {
+    const item = await note('one');
+    const kept = await note('two', 'Other');
+    leave(item.id, 'one a', 'one', 'e1');
+    leave(item.id, 'one b', 'one', 'e2');
+    leave(kept.id, 'two a', 'two');
+    await deleteItemsForever([item.id]);
+    expect(listDrafts().map((ref) => ref.draft.text)).toEqual(['two a']);
+  });
+
+  it('erasing removes every draft and changes the epoch', () => {
+    leave('a', 'text', 'x');
+    const before = draftEpoch();
+    resetDrafts();
+    expect(listDrafts()).toEqual([]);
+    expect(draftEpoch()).not.toBe(before);
+  });
+
+  it('resolveAllDrafts skips held drafts and reports what is still waiting', async () => {
     const open = await note('a', 'Open');
     const closed = await note('b', 'Closed');
-    writeDraft(open.id, 'a1', ['a']);
-    writeDraft(closed.id, 'b1', ['b']);
-    expect(await resolveAllDrafts((id) => id === open.id)).toBe(0);
+    const held = leave(open.id, 'a1', 'a');
+    leave(closed.id, 'b1', 'b');
+    expect(await resolveAllDrafts((ref) => ref.key === held.key)).toBe(0);
     expect(await contentOf(open.id)).toBe('a');
     expect(await contentOf(closed.id)).toBe('b1');
-    expect(readDraft(open.id)?.text).toBe('a1');
+    expect(listDrafts().map((ref) => ref.draft.text)).toEqual(['a1']);
 
-    writeDraft(closed.id, 'b2', ['b1']);
+    leave(closed.id, 'b2', 'b1');
     const broken = vi.spyOn(db.items, 'get').mockRejectedValue(new Error('disk full'));
-    expect(await resolveAllDrafts((id) => id === open.id)).toBe(1);
-    expect(readDraft(closed.id)?.text).toBe('b2');
+    expect(await resolveAllDrafts((ref) => ref.key === held.key)).toBe(1);
+    expect(listDrafts(closed.id).map((ref) => ref.draft.text)).toEqual(['b2']);
     broken.mockRestore();
   });
 });
