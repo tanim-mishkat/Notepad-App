@@ -1,24 +1,22 @@
 import { Check, LoaderCircle, type LucideIcon } from 'lucide-react';
 import { useRef, useState } from 'react';
+import type { Kind } from '../db/types';
+import KindGlyph from './KindGlyph';
 
 export interface Action {
   label: string;
   /** A quiet second line. */
   hint?: string;
-  icon: LucideIcon;
+  icon?: LucideIcon;
+  /** Shows this kind's glyph instead of an icon. */
+  kind?: Kind;
   /** A returned promise shows the row as busy until it settles. */
   onClick: (trigger: HTMLElement) => unknown;
   disabled?: boolean;
   checked?: boolean;
 }
 
-interface Props {
-  actions: Action[];
-  /** Focuses the first row, for a list that replaces another. */
-  autoFocus?: boolean;
-}
-
-export default function ActionList({ actions, autoFocus }: Props) {
+export default function ActionList({ actions }: { actions: Action[] }) {
   const [busy, setBusy] = useState<string>();
   // Set at once, so a double tap cannot start the same task twice.
   const running = useRef(false);
@@ -37,24 +35,30 @@ export default function ActionList({ actions, autoFocus }: Props) {
 
   return (
     <ul>
-      {actions.map((action, index) => {
-        const { label, hint, icon: Icon, disabled, checked } = action;
+      {actions.map((action) => {
+        const { label, hint, icon: Icon, kind, disabled, checked } = action;
         const working = busy === label;
+        const spinner = <LoaderCircle size={20} className="animate-spin" aria-hidden />;
         return (
           <li key={label}>
             <button
               type="button"
-              autoFocus={autoFocus && index === 0}
               onClick={(event) => run(action, event.currentTarget)}
               disabled={disabled || busy !== undefined}
               aria-busy={working || undefined}
               aria-pressed={checked}
               className="flex min-h-12 w-full items-center gap-4 rounded-xl px-3 text-left text-base transition hover:bg-surface-2 active:bg-surface-2 disabled:pointer-events-none disabled:not-aria-busy:opacity-40"
             >
-              {working ? (
-                <LoaderCircle size={20} className="animate-spin" aria-hidden />
+              {kind ? (
+                working ? (
+                  <span className="grid size-9 shrink-0 place-items-center">{spinner}</span>
+                ) : (
+                  <KindGlyph kind={kind} />
+                )
+              ) : working ? (
+                spinner
               ) : (
-                <Icon size={20} aria-hidden />
+                Icon && <Icon size={20} aria-hidden />
               )}
               <span className="flex-1">
                 {label}

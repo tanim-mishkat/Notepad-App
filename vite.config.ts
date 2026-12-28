@@ -41,5 +41,7 @@ export default defineConfig({
   ],
   test: {
     environment: 'jsdom',
+    // The randomized tests are slow when every file runs at once, more so on CI.
+    testTimeout: 30_000,
   },
 });

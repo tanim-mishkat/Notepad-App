@@ -40,7 +40,11 @@ export async function createLineDrawer(): Promise<Draw> {
   const canvas = document.createElement('canvas');
   const context = canvas.getContext('2d', { alpha: false });
   if (!context) throw new Error('This device cannot draw PDF pages');
-  await (fonts ??= loadFonts());
+  // The font is only for looks: without it text is drawn in the system's, and the next
+  // export tries again.
+  await (fonts ??= loadFonts().catch(() => {
+    fonts = undefined;
+  }));
 
   function draw(block: LineBlock, font: string, line: Line): LineImage {
     context!.font = font;

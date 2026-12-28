@@ -114,12 +114,12 @@ describe('NoteEditor', () => {
     expect(toggle().getAttribute('aria-pressed')).toBe('true');
 
     fireEvent.click(toggle());
-    expect(screen.getByText(/will be simplified/)).toBeDefined();
+    expect(screen.getByText(/will simplify some/)).toBeDefined();
     fireEvent.click(screen.getByRole('button', { name: 'Cancel', hidden: true }));
     expect(source().value).toBe(content);
 
     fireEvent.click(toggle());
-    fireEvent.click(screen.getByRole('button', { name: 'Continue', hidden: true }));
+    fireEvent.click(screen.getByRole('button', { name: 'Switch', hidden: true }));
     expect(box().textContent).toBe('kept');
     fireEvent.click(toggle());
     fireEvent.click(toggle());

@@ -1,5 +1,7 @@
 // @vitest-environment jsdom
+import { getSchema, type JSONContent } from '@tiptap/core';
 import { describe, expect, it } from 'vitest';
+import { noteExtensions } from './extensions';
 import {
   htmlToMarkdown,
   isLossless,
@@ -107,6 +109,11 @@ describe('Markdown round trip', () => {
   });
 
   // Task lists are cut out before parsing, so their edges need a check of their own.
+  it('reads a task list written directly under a paragraph', () => {
+    const blocks = parseMarkdown('text\n- [ ] task').content!.map((block) => block.type);
+    expect(blocks).toEqual(['paragraph', 'taskList']);
+  });
+
   it('ends a task list where the next unindented block starts', () => {
     const source =
       '- [ ] a\n  - [x] nested\n\n  ```\n  code\n  ```\n\ntext\n\n- [ ] b\n\n# Heading\n\n- plain';
@@ -186,6 +193,70 @@ describe('hostile input', () => {
     expect(toLinkHref('me@example.com')).toBe('mailto:me@example.com');
     for (const bad of ['javascript:alert(1)', 'data:text/html,x', 'file:///c', 'two words', 'x']) {
       expect(toLinkHref(bad)).toBeNull();
+    }
+  });
+});
+
+describe('emphasis next to punctuation', () => {
+  it.each([
+    ['<b>Total:</b>500', '**Total**:500'],
+    ['<b>Total: </b>500', '**Total:** 500'],
+    ['<b>Total:</b> 500', '**Total:** 500'],
+    ['a<b>(x)</b>', 'a(**x)**'],
+    ['<i>Total:</i>500', '*Total*:500'],
+    ['<s>Total:</s>500', '~~Total~~:500'],
+    ['<b>テスト。</b>テスト', '**テスト**。テスト'],
+    ['<b>🙂</b>a', '🙂a'],
+  ])('writes %s as %s', (html, markdown) => {
+    expect(htmlToMarkdown(`<p>${html}</p>`)).toBe(markdown);
+  });
+
+  it('never shows a delimiter as text, wherever the marks fall', () => {
+    let seed = 11;
+    const below = (n: number) => (seed = (seed * 48271) % 2147483647) % n;
+    const PIECES = [
+      ...['a', 'b', '5', 'テ', '。', '🙂', '👨‍👩‍👧', 'é', ' ', ' ', '.', ':', '(', ')', '"'],
+      ...['!', '-', '[', ']', '#', '+', '>', '|', '&', '<'],
+    ];
+    const block = (content: JSONContent[]) => ({ type: 'paragraph', content });
+    const CONTAINERS: ((content: JSONContent[]) => JSONContent)[] = [
+      block,
+      (content) => ({ type: 'heading', attrs: { level: 2 }, content }),
+      (content) => ({
+        type: 'bulletList',
+        content: [{ type: 'listItem', content: [block(content)] }],
+      }),
+    ];
+
+    for (let i = 0; i < 400; i++) {
+      const typed = Array.from({ length: 1 + below(10) }, () => PIECES[below(PIECES.length)]!);
+      // A blank block has no text to mark.
+      if (!typed.join('').trim()) continue;
+      // Code and a link that cross each other are a separate limit of the serializer.
+      const wrapper = below(2) ? 'code' : 'link';
+      const ranges = ['bold', 'italic', 'strike', wrapper].map((type) => {
+        const from = below(typed.length);
+        const to =
+          below(8) < (type === 'code' || type === 'link' ? 1 : 4) ? from + 1 + below(5) : from;
+        const attrs = type === 'link' ? { attrs: { href: 'https://a.io' } } : {};
+        return { mark: { type, ...attrs }, from, to };
+      });
+      const content = typed.map((text, at) => ({
+        type: 'text',
+        text,
+        marks: ranges.filter(({ from, to }) => at >= from && at < to).map(({ mark }) => mark),
+      }));
+      // Through the schema, which joins neighbours and orders marks as the editor does.
+      const doc = getSchema(noteExtensions)
+        .nodeFromJSON({ type: 'doc', content: [CONTAINERS[below(CONTAINERS.length)]!(content)] })
+        .toJSON() as JSONContent;
+
+      const markdown = serializeMarkdown(doc);
+      const shown = document.createElement('div');
+      shown.innerHTML = markdownToHtml(markdown);
+      expect(shown.textContent.replace(/\s/g, ''), JSON.stringify(markdown)).toBe(
+        typed.join('').replace(/\s/g, ''),
+      );
     }
   });
 });

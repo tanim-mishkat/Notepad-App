@@ -62,9 +62,10 @@ function runs(spans: Span[], bold = false) {
         new TextRun({
           text,
           break: i ? 1 : undefined,
-          bold: span.bold || bold,
-          italics: span.italic,
-          strike: span.strike,
+          // `false` would override a style applied later in Word.
+          bold: span.bold || bold || undefined,
+          italics: span.italic || undefined,
+          strike: span.strike || undefined,
           style: span.code ? 'CodeChar' : style,
           rightToLeft: textDirection(text) === 'rtl' || undefined,
         }),
@@ -82,9 +83,10 @@ const isRtl = (spans: Span[]) =>
 const leftIndent = ({ depth, quotes }: Place) =>
   depth || quotes ? { left: depth * LIST_INDENT + quotes * QUOTE_INDENT } : undefined;
 
-/** Builds the body; numbered lists add their own numbering as they are met. */
+/** Builds the body; each start number gets one list definition, restarted per list. */
 function buildBody(blocks: Block[]) {
-  const numbering = [{ reference: 'bullets', levels: levels(false) }];
+  const numbering = new Map([['bullets', levels(false)]]);
+  let lists = 0;
 
   const paragraph = (spans: Span[], place: Place, heading?: number) =>
     new Paragraph({
@@ -97,11 +99,9 @@ function buildBody(blocks: Block[]) {
 
   function list(block: ListBlock, place: Place): Child[] {
     const level = Math.min(place.depth, MAX_LEVEL);
-    let reference = 'bullets';
-    if (block.ordered) {
-      reference = `numbers-${numbering.length}`;
-      numbering.push({ reference, levels: levels(true, block.start) });
-    }
+    const reference = block.ordered ? `numbers-${block.start ?? 1}` : 'bullets';
+    if (!numbering.has(reference)) numbering.set(reference, levels(true, block.start));
+    const instance = block.ordered ? ++lists : undefined;
     const indent = {
       left: LIST_INDENT * (level + 1) + place.quotes * QUOTE_INDENT,
       hanging: HANGING,
@@ -115,7 +115,7 @@ function buildBody(blocks: Block[]) {
       const marked = !box || block.ordered;
       return [
         new Paragraph({
-          numbering: marked ? { reference, level } : undefined,
+          numbering: marked ? { reference, level, instance } : undefined,
           indent,
           bidirectional: isRtl(lead),
           children: [...(box ? [new TextRun(box)] : []), ...runs(lead)],
@@ -128,7 +128,9 @@ function buildBody(blocks: Block[]) {
   function table(rows: Span[][][]) {
     const columns = rows[0].length;
     const width = Math.floor(PAGE_WIDTH / columns);
+    const text = rows.flat(2).map((span) => span.text);
     return new Table({
+      visuallyRightToLeft: textDirection(text.join('')) === 'rtl' || undefined,
       width: { size: width * columns, type: WidthType.DXA },
       columnWidths: Array<number>(columns).fill(width),
       rows: rows.map(
@@ -159,10 +161,13 @@ function buildBody(blocks: Block[]) {
         case 'paragraph':
           return [paragraph(block.spans, place)];
         // One paragraph per line, so that the lines survive a trip back to Markdown.
-        case 'code':
-          return block.text
+        case 'code': {
+          const lines = block.text
             .split('\n')
             .map((line) => new Paragraph({ style: 'Code', indent: leftIndent(place), text: line }));
+          // Without a gap two code blocks would read back as one.
+          return children[i + 1]?.type === 'code' ? [...lines, new Paragraph({})] : lines;
+        }
         case 'quote':
           return walk(block.blocks, { ...place, quotes: place.quotes + 1 });
         case 'list':
@@ -178,7 +183,9 @@ function buildBody(blocks: Block[]) {
     });
   }
 
-  return { children: walk(blocks, { depth: 0, quotes: 0 }), numbering };
+  const children = walk(blocks, { depth: 0, quotes: 0 });
+  const config = [...numbering].map(([reference, levels]) => ({ reference, levels }));
+  return { children, numbering: config };
 }
 
 const mdToDocx: Convert = async (input, name) => {
@@ -206,7 +213,9 @@ const mdToDocx: Convert = async (input, name) => {
       characterStyles: [
         { id: 'CodeChar', name: 'Code Char', run: { font: MONO, shading: SHADING } },
       ],
-      default: { document: { paragraph: { spacing: { after: 120 } } } },
+      default: {
+        document: { run: { font: 'Calibri', size: 22 }, paragraph: { spacing: { after: 120 } } },
+      },
     },
     sections: [{ children }],
   });

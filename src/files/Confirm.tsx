@@ -5,6 +5,8 @@ interface Props {
   message?: string;
   loading?: boolean;
   confirmLabel: string;
+  /** Red unless nothing is lost by confirming. */
+  variant?: 'primary' | 'danger';
   onConfirm: () => void;
   onCancel: () => void;
 }
@@ -14,6 +16,7 @@ export default function Confirm({
   message,
   loading,
   confirmLabel,
+  variant = 'danger',
   onConfirm,
   onCancel,
 }: Props) {
@@ -25,7 +28,7 @@ export default function Confirm({
         <Button variant="secondary" disabled={loading} onClick={onCancel}>
           Cancel
         </Button>
-        <Button variant="danger" loading={loading} onClick={onConfirm}>
+        <Button variant={variant} loading={loading} onClick={onConfirm}>
           {confirmLabel}
         </Button>
       </div>

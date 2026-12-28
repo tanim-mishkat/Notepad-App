@@ -12,7 +12,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import { formatLabel, formatOf, targetsFor } from '../convert/registry';
-import { restoreItems, updateItem, type Item } from '../db';
+import { kindFromFile, restoreItems, updateItem, type Item } from '../db';
 import type { Action } from '../ui/ActionList';
 import { goBack } from '../ui/navigation';
 import { duplicate, exportAs, exportItem, saveAsNote, trashWithUndo } from './actions';
@@ -44,7 +44,7 @@ function targets(item: Item) {
 export const exportActions = (item: Item): Action[] =>
   targets(item).map((to) => ({
     label: formatLabel(to),
-    icon: FileOutput,
+    kind: kindFromFile(`x.${to}`),
     onClick: () => working(() => exportAs(item.id, to)),
   }));
 
@@ -98,13 +98,16 @@ export function itemActions(item: Item): Action[] {
       disabled: empty,
       onClick: closing(() => exportItem(item.id, 'share')),
     },
-    {
+  ];
+  // A note's copy is Export → Markdown.
+  if (item.kind !== 'note') {
+    exports.push({
       label: 'Save copy',
       icon: Download,
       disabled: empty,
       onClick: closing(() => exportItem(item.id, 'save')),
-    },
-  ];
+    });
+  }
 
   return [
     { label: 'Rename', icon: Pencil, onClick: () => openSheet('rename', [item]) },

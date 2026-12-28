@@ -132,18 +132,14 @@ export async function exportItem(id: string, mode: 'share' | 'save') {
   }
 }
 
-/** A converter message meant for the reader. */
-const UNDRAWABLE = 'This note uses a script PDF export cannot draw yet';
-
 export async function exportAs(id: string, to: Format) {
   try {
     const source = await readItem(id);
     if (!source) return;
     const output = await convert(asFile(source), to);
     if (await saveFile(output, output.name)) toast('Saved');
-  } catch (error) {
-    const shown = error instanceof Error && error.message === UNDRAWABLE;
-    toast(shown ? UNDRAWABLE : 'Could not export this file.');
+  } catch {
+    toast('Could not export this file.');
   }
 }
 

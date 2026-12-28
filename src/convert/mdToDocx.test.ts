@@ -73,3 +73,38 @@ async function readEntry(zip: Buffer, path: string): Promise<string> {
   };
   return (await openArrayBuffer(zip)).read(path, 'utf-8');
 }
+
+describe('word specifics', () => {
+  const part = async (markdown: string, path: string) => readEntry(await build(markdown), path);
+  const body = (markdown: string) => part(markdown, 'word/document.xml');
+
+  it('mirrors right-to-left tables only', async () => {
+    expect(await body('| اسم | n |\n|---|---|\n| x | y |')).toContain('<w:bidiVisual/>');
+    expect(await body('| a | n |\n|---|---|\n| x | y |')).not.toContain('bidiVisual');
+  });
+
+  it('leaves bold, italic and strike open for a style to set', async () => {
+    expect(await body('plain')).not.toMatch(/<w:(b|i|strike) w:val="false"/);
+  });
+
+  it('shares one list definition between lists that start alike', async () => {
+    const xml = await part('1. a\n\ntext\n\n'.repeat(30), 'word/numbering.xml');
+    // Bullets (two, the library's own included) and one for the numbers.
+    expect(xml.match(/<w:abstractNum /g)).toHaveLength(3);
+  });
+
+  it('keeps adjacent tables apart', async () => {
+    const table = '| a |\n|---|\n| b |';
+    expect(await body(`${table}\n\n${table}`)).not.toContain('</w:tbl><w:tbl>');
+  });
+
+  it('sets its own font and size', async () => {
+    const styles = await part('a', 'word/styles.xml');
+    expect(styles).toMatch(/<w:rPrDefault>.*Calibri.*<w:sz w:val="22"\/>.*<\/w:rPrDefault>/);
+  });
+
+  it('follows the outer link of a linked picture', async () => {
+    const html = await readBack('[![cat](https://a.example/c.png)](https://b.example/)');
+    expect(html).toContain('<a href="https://b.example/">cat</a>');
+  });
+});

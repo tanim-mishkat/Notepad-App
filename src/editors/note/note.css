@@ -1,4 +1,33 @@
 /* The rich note view. Colours come from the theme tokens only. */
+/* An edge fades while there are tools beyond it. */
+.note-tools {
+  --fade-before: 0px;
+  --fade-after: 0px;
+  scroll-padding-inline: 3.5rem;
+  -webkit-mask-image: linear-gradient(
+    to right,
+    transparent,
+    black var(--fade-before),
+    black calc(100% - var(--fade-after)),
+    transparent
+  );
+  mask-image: linear-gradient(
+    to right,
+    transparent,
+    black var(--fade-before),
+    black calc(100% - var(--fade-after)),
+    transparent
+  );
+}
+
+.note-tools[data-before] {
+  --fade-before: 3.5rem;
+}
+
+.note-tools[data-after] {
+  --fade-after: 3.5rem;
+}
+
 .note-scroll {
   overflow-y: auto;
   overscroll-behavior: contain;
@@ -60,22 +89,54 @@
 .note-prose ul[data-type='taskList'] > li {
   display: flex;
   align-items: flex-start;
-  gap: 0.25rem;
 }
 
+/* A 44 px tap area reaching into the margin, so text starts where bullet text does. */
 .note-prose ul[data-type='taskList'] > li > label {
+  position: relative;
+  z-index: 1;
   display: grid;
   flex-shrink: 0;
+  align-content: center;
   width: 2.75rem;
   height: 2.75rem;
-  margin-left: -0.75rem;
-  place-items: center;
+  margin: 0 -0.25rem 0 -1rem;
+  padding-left: 1rem;
+  justify-content: start;
+}
+
+/* The box, with the tick laid over it in the same cell. */
+.note-prose ul[data-type='taskList'] > li > label > input,
+.note-prose ul[data-type='taskList'] > li > label::after {
+  grid-area: 1 / 1;
 }
 
 .note-prose ul[data-type='taskList'] > li > label > input {
+  appearance: none;
   width: 1.125rem;
   height: 1.125rem;
-  accent-color: var(--accent);
+  margin: 0;
+  border: 1.5px solid var(--text-3);
+  border-radius: 0.3125rem;
+  background: transparent;
+  cursor: pointer;
+}
+
+.note-prose ul[data-type='taskList'] > li > label > input:checked {
+  border-color: var(--accent);
+  background: var(--accent);
+}
+
+.note-prose ul[data-type='taskList'] > li[data-checked='true'] > label::after {
+  content: '';
+  width: 0.3125rem;
+  height: 0.625rem;
+  margin: auto;
+  border: solid var(--bg);
+  border-width: 0 2px 2px 0;
+  translate: 0 -1px;
+  rotate: 45deg;
+  pointer-events: none;
 }
 
 .note-prose ul[data-type='taskList'] > li > div {
@@ -86,6 +147,17 @@
 
 .note-prose ul[data-type='taskList'] > li[data-checked='true'] > div > p {
   color: var(--text-2);
+}
+
+/* With a mouse the row is as tight as a bullet's. */
+@media (pointer: fine) {
+  .note-prose ul[data-type='taskList'] > li > label {
+    height: 1.625rem;
+  }
+
+  .note-prose ul[data-type='taskList'] > li > div {
+    padding-block: 0;
+  }
 }
 
 .note-prose blockquote {

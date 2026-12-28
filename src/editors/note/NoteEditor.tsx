@@ -77,7 +77,7 @@ export default function NoteEditor({ item }: { item: Item }) {
             icon={FileCode}
             label="Markdown"
             aria-pressed={mode === 'source'}
-            className="aria-pressed:bg-text/15"
+            className="aria-pressed:bg-accent/15 aria-pressed:text-accent"
             onClick={toggle}
           />,
           slot,
@@ -101,14 +101,15 @@ export default function NoteEditor({ item }: { item: Item }) {
             setAccepted(false);
             setText(event.target.value);
           }}
-          className="min-h-0 w-full flex-1 resize-none bg-transparent px-[max(1rem,calc((100%-70ch)/2))] pt-2 pb-[calc(1rem+env(safe-area-inset-bottom))] text-base leading-relaxed outline-none"
+          className="min-h-0 w-full flex-1 resize-none bg-transparent px-[max(1rem,calc((100%-70ch)/2))] pt-2 pb-[calc(1rem+env(safe-area-inset-bottom))] font-mono text-base leading-relaxed outline-none"
         />
       )}
 
       <Sheet open={confirming} onClose={() => setConfirming(false)} label="Simplify formatting">
         <Confirm
-          title="Some formatting in this note is not supported here and will be simplified."
-          confirmLabel="Continue"
+          title="Editing in rich view will simplify some of this note's formatting."
+          confirmLabel="Switch"
+          variant="primary"
           onCancel={() => setConfirming(false)}
           onConfirm={() => {
             setConfirming(false);

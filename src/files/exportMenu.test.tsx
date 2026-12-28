@@ -80,20 +80,37 @@ describe('Export', () => {
     expect(useItemSheet.getState().open).toBe(false);
   });
 
-  it.each([
-    ['boom', 'Could not export this file.'],
-    [
-      'This note uses a script PDF export cannot draw yet',
-      'This note uses a script PDF export cannot draw yet',
-    ],
-  ])('reports a failure (%s) in one toast', async (thrown, shown) => {
-    registry.convert.mockRejectedValue(new Error(thrown));
+  it('reports a failure in one toast', async () => {
+    registry.convert.mockRejectedValue(new Error('boom'));
     menu(await note());
     press('Export');
     press('PDF');
 
-    await waitFor(() => expect(useToast.getState().current?.message).toBe(shown));
+    await waitFor(() =>
+      expect(useToast.getState().current?.message).toBe('Could not export this file.'),
+    );
     expect(platform.saveFile).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['pointer', () => fireEvent.pointerDown(window)],
+    ['keyboard', () => fireEvent.keyDown(window, { key: 'Enter' })],
+  ])('focuses the first format only when opened from the keyboard (%s)', async (by, use) => {
+    const item = await note();
+    use();
+    menu(item);
+    press('Export');
+
+    const sheet = screen.getByRole('heading', { name: 'Export', hidden: true }).closest('dialog')!;
+    const expected = by === 'keyboard' ? row('PDF') : sheet.querySelector('.sheet-body');
+    await waitFor(() => expect(document.activeElement).toBe(expected));
+  });
+
+  it('offers Export instead of Save copy for a note', async () => {
+    menu(await note());
+
+    expect(row('Share')).not.toBeNull();
+    expect(row('Save copy')).toBeNull();
   });
 
   it('is absent when nothing can be made from the item', async () => {

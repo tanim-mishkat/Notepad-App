@@ -7,7 +7,12 @@ import {
   type JSONContent,
   type MarkdownTokenizer,
 } from '@tiptap/core';
-import { TaskItem, TaskList } from '@tiptap/extension-list';
+import {
+  ORDERED_LIST_MARKER_PATTERN,
+  TaskItem,
+  TaskList,
+  detectMarkerType,
+} from '@tiptap/extension-list';
 import { TableKit } from '@tiptap/extension-table';
 import { Markdown } from '@tiptap/markdown';
 import StarterKit from '@tiptap/starter-kit';
@@ -17,15 +22,28 @@ export const AMP = '\uE000';
 export const LT = '\uE001';
 export const GT = '\uE002';
 export const LOW = '\uE003';
+export const OPEN = '\uE004';
+export const CLOSE = '\uE005';
+
+// The parser skips `<…>` as a tag when pairing delimiters, so no `<` before a `>` stays bare.
+const escapeAngles = (block: string) => {
+  const end = block.lastIndexOf(GT);
+  return end < 0 ? block : block.slice(0, end).replace(/\uE001(?! )/g, '\\<') + block.slice(end);
+};
 
 export function restoreText(markdown: string): string {
   return markdown
+    .split('\n\n')
+    .map(escapeAngles)
+    .join('\n\n')
     .replace(/\uE000(?=(?:#\d+|#x[\da-f]+|[a-z][a-z\d]*);)/gi, '&amp;')
     .replaceAll(AMP, '&')
     .replace(/\uE001(?=[a-z/!?])/gi, '\\<')
     .replaceAll(LT, '<')
     .replaceAll(GT, '>')
-    .replaceAll(LOW, '_');
+    .replaceAll(LOW, '_')
+    .replaceAll(OPEN, '[')
+    .replaceAll(CLOSE, ']');
 }
 
 // Whitespace and control characters are ignored by browsers inside a scheme.
@@ -52,6 +70,11 @@ const bareLinks = (markdown: string) =>
     },
   );
 
+// TipTap also numbers lists by letter and roman numeral: `a.` or `iv)`.
+const LIST_MARKER = new RegExp(`^(${ORDERED_LIST_MARKER_PATTERN})([.)])(?=\\s|$)`);
+const escapeMarker = (start: string, marker: string, end: string) =>
+  /^\d+$/.test(marker) || detectMarkerType(marker) ? `${marker}\\${end}` : start;
+
 // Literal text must not be read back as a heading, list, quote, rule or code.
 const escapeLineStarts = (markdown: string) =>
   markdown
@@ -60,7 +83,7 @@ const escapeLineStarts = (markdown: string) =>
       line
         .replace(/^[ \t]+/, '')
         .replace(/^(#{1,6}(?=\s|$)|[-+](?=\s|$)|\uE002)/, '\\$1')
-        .replace(/^(\d{1,9})([.)])(?=\s|$)/, '$1\\$2')
+        .replace(LIST_MARKER, escapeMarker)
         .replace(/^(?=[|:]*-[\s|:-]*$)/, '\\')
         .replace(/^(?==+\s*$)/, '\\'),
     )
@@ -81,6 +104,14 @@ const OVERRIDES: Record<string, (extension: AnyExtension) => AnyExtension> = {
       renderMarkdown: (node, helpers) =>
         escapeLineStarts(bareLinks(helpers.renderChildren(node.content ?? []))),
     }),
+  // A closing run of `#` would be read as part of the heading marker and dropped.
+  heading: (extension) =>
+    (extension as Node).extend({
+      renderMarkdown(node, helpers, context) {
+        const markdown = this.parent?.(node, helpers, context) ?? '';
+        return markdown.replace(/^(#+ (?:.*\s)?)(#+\s*)$/s, '$1\\$2');
+      },
+    }),
   table: (extension) => {
     const tokenizer = extension.config.markdownTokenizer as MarkdownTokenizer;
     const start = tokenizer.start as (src: string) => number;
@@ -94,7 +125,8 @@ const OVERRIDES: Record<string, (extension: AnyExtension) => AnyExtension> = {
     });
   },
   // Markdown allows bold, italic and links around code.
-  code: (extension) => extension.extend({ excludes: '' }),
+  // Innermost, so no delimiter lands inside the backticks.
+  code: (extension) => extension.extend({ excludes: '', priority: 1 }),
   codeBlock: (extension) =>
     extension.extend({
       renderMarkdown: (node: JSONContent, helpers) => {
@@ -126,6 +158,9 @@ const tokenizer = TaskList.config.markdownTokenizer!;
 const Tasks = TaskList.extend({
   markdownTokenizer: {
     ...tokenizer,
+    // The default only ever matches inside a paragraph, splitting `a - [ ] b` in two.
+    // Real lists already end a paragraph.
+    start: () => -1,
     tokenize(src, tokens, lexer) {
       if (!/^\s*[-+*]\s+\[[ xX]\]\s/.test(src)) return undefined;
       // An unindented line that is not a task ends the list.

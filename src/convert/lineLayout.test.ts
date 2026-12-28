@@ -23,6 +23,12 @@ describe('wrapText', () => {
     expect(wrapText('👨‍👩‍👧👨‍👩‍👧', 5, count)).toEqual(['👨‍👩‍👧', '👨‍👩‍👧']);
   });
 
+  it('cuts an over-long word of emoji between them, never inside one', () => {
+    // Seven code points would end a line in the middle of the second family.
+    expect(wrapText('👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧', 12, count)).toEqual(['👨‍👩‍👧👨‍👩‍👧', '👨‍👩‍👧']);
+    expect(wrapText('👨‍👩‍👧👨‍👩‍👧', 7, count)).toEqual(['👨‍👩‍👧', '👨‍👩‍👧']);
+  });
+
   it('keeps leading indentation and empty lines', () => {
     expect(wrapText('    code', 20, count)).toEqual(['    code']);
     expect(wrapText('', 20, count)).toEqual(['']);

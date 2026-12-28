@@ -6,7 +6,7 @@ import type { LineBlock } from './lineLayout';
 import { createLineDrawer } from './lineRender';
 import mdToPdf from './mdToPdf';
 import { parseBlocks } from './model';
-import { headingNeedsBreak, pdfContent } from './pdfContent';
+import { pdfContent } from './pdfContent';
 import { createPdfBlob } from './pdfEngine';
 
 // The canvas needs a real browser: every drawn block is two 1x1 lines here.
@@ -118,7 +118,7 @@ describe('pdf content', () => {
     canvas?: object[];
     image?: string;
     link?: string;
-    headlineLevel?: number;
+    unbreakable?: boolean;
     table: { widths: number[]; body: Node[][] };
     layout: { vLineWidth(i: number): number };
   }
@@ -196,45 +196,93 @@ describe('pdf content', () => {
     expect(asked()[0].text).toBe('🎉 a (https://a.example)');
   });
 
-  it('draws a code block with its own style, and marks headings', () => {
-    const [heading, emoji, code] = define('# Title\n\n## Go 🎉\n\n```\na → b\n```');
-    expect(heading.headlineLevel).toBe(1);
-    expect(emoji.stack.map((line: Node) => line.headlineLevel)).toEqual([2, 2]);
+  it('draws a code block and headings with their own style', () => {
+    const [kept, code] = define('# Title\n\n## Go 🎉\n\n```\na → b\n```');
+    expect(drawn(kept.stack[1])).toBe(true);
     expect(drawn(code)).toBe(true);
     expect(asked()).toMatchObject([
       { size: 18, bold: true },
       { size: 9, code: true, text: 'a → b' },
     ]);
   });
+
+  it('ticks only finished tasks and counts from the start number', () => {
+    const [tasks, numbers] = define('- [ ] a\n- [x] b\n\n7. c\n8. d');
+    const [open, done] = tasks.stack.map((row) => row.columns[0].canvas!);
+    expect(open).toHaveLength(1);
+    expect(done).toHaveLength(2);
+    expect(numbers.stack.map((row) => row.columns[0].text)).toEqual(['7.', '8.']);
+  });
+
+  it('expands tabs in the text, never before the structure is read', () => {
+    const [list, , code] = define('-\ta\n\t-\tb\n\ntext\n\n```\n\tx\n```');
+    const [, nested] = list.stack[0].columns[1].stack;
+    expect(nested.stack[0].columns[1].stack[0].text[0].text).toBe('b');
+    expect((code.table.body[0][0].text as string).trimEnd()).toBe('    x');
+  });
+
+  it('gives a very long word break points, between whole characters', () => {
+    const family = '👨‍👩‍👧';
+    const [long, short] = define(`${'é'.repeat(600)}\n\n${'x'.repeat(100)}`);
+    expect(long.text[0].text.split('\u200b')).toHaveLength(75);
+    expect(short.text[0].text).not.toContain('\u200b');
+    draw.mockClear();
+    const [code] = define('`' + 'a'.repeat(600) + '`');
+    expect(code.text[0].text).not.toContain('\u200b');
+    const [drawnWord] = define(family.repeat(600));
+    expect(drawn(drawnWord)).toBe(true);
+    expect(asked()[0].text.replaceAll('\u200b', '').split(family).join('')).toBe('');
+  });
 });
 
-describe('headingNeedsBreak', () => {
-  it('has pdfmake move a heading off the foot of a page', async () => {
-    const needsBreak = vi.fn(headingNeedsBreak);
-    // Thirty-two short paragraphs leave room for the heading, but not for any text under it.
-    const markdown = `${'Filler.\n\n'.repeat(32)}## Heading\n\n${'Text. '.repeat(100)}`;
-    await createPdfBlob({
-      pageSize: 'A4',
-      pageMargins: 56,
-      defaultStyle: { fontSize: 11, lineHeight: 1.2 },
-      content: pdfContent(parseBlocks(markdown), { width: 483, spacing: 6 }, draw),
-      pageBreakBefore: needsBreak,
-    });
-    expect(needsBreak.mock.results.filter((result) => result.value)).toHaveLength(1);
+/** The page and height pdfmake gave a node. */
+const at = (node: unknown) =>
+  (node as { positions: { pageNumber: number; top: number }[] }).positions[0];
+
+const createPdf = (content: unknown) =>
+  createPdfBlob({
+    pageSize: 'A4',
+    pageMargins: 56,
+    defaultStyle: { fontSize: 11, lineHeight: 1.2 },
+    content,
   });
 
-  const heading = { headlineLevel: 1 };
-  const page = (following: object[], next: object[], previous: object[]) => ({
-    getFollowingNodesOnPage: () => following,
-    getNodesOnNextPage: () => next,
-    getPreviousNodesOnPage: () => previous,
+describe('headings', () => {
+  const layOut = async (markdown: string) => {
+    const content = pdfContent(parseBlocks(markdown), { width: 483, spacing: 6 }, draw);
+    await createPdf(content);
+    return content;
+  };
+
+  it('keeps a heading off the foot of a page, with its text right under it', async () => {
+    for (const fillers of [30, 31, 32, 33, 34]) {
+      const markdown = `${'Filler.\n\n'.repeat(fillers)}## Heading\n\n${'Text. '.repeat(100)}`;
+      const content = await layOut(markdown);
+      const [kept, after] = content.slice(-2) as [{ stack: unknown[] }, unknown];
+      const [heading, text] = [at(kept.stack[0]), at(after)];
+      expect(text.pageNumber).toBe(heading.pageNumber);
+      // One line of 18 pt heading and its margin.
+      expect(text.top - heading.top).toBeCloseTo(18 * 1.406 + 6, 0);
+    }
   });
 
-  it('moves a heading that would end its page, and nothing else', () => {
-    expect(headingNeedsBreak(heading, page([heading], [{}], [{}]))).toBe(true);
-    expect(headingNeedsBreak(heading, page([{}], [{}], [{}]))).toBe(false);
-    expect(headingNeedsBreak(heading, page([], [], [{}]))).toBe(false);
-    expect(headingNeedsBreak(heading, page([], [{}], []))).toBe(false);
-    expect(headingNeedsBreak({}, page([], [{}], [{}]))).toBe(false);
+  it('leaves a heading at the very end as it is', () => {
+    const [, last] = pdfContent(parseBlocks('a\n\n## b'), { width: 483, spacing: 6 }, draw);
+    expect(last.unbreakable).toBeUndefined();
+  });
+
+  it('lays out a long note with many headings in good time', { timeout: 60_000 }, async () => {
+    const note = `## Heading\n\n${'Some text under the heading. '.repeat(33)}\n\n`.repeat(400);
+    expect(note.length).toBeGreaterThan(380_000);
+    const start = performance.now();
+    await build(note);
+    // Laying the document out again for each page break took many times this.
+    expect(performance.now() - start).toBeLessThan(10_000);
+  });
+
+  it('cuts a very long unbroken string in good time', { timeout: 60_000 }, async () => {
+    const start = performance.now();
+    await build('x'.repeat(20_000));
+    expect(performance.now() - start).toBeLessThan(6_000);
   });
 });

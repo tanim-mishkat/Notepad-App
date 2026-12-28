@@ -2,7 +2,7 @@ import { Placeholder } from '@tiptap/extensions';
 import { EditorContent, useEditor } from '@tiptap/react';
 import { useEffect, useRef, useState } from 'react';
 import { noteExtensions } from './extensions';
-import { isLossless, parseMarkdown, serializeMarkdown } from './markdown';
+import { isLossless, parseMarkdown, serializeDocument } from './markdown';
 import { pasteMarkdown } from './paste';
 import Toolbar from './Toolbar';
 import './note.css';
@@ -32,22 +32,16 @@ interface Props {
 }
 
 export default function RichText({ text, onChange, onUnsupported, autoFocus, keyboard }: Props) {
-  const [initial] = useState(() => {
-    const doc = parseMarkdown(text);
-    return { doc, markdown: serializeMarkdown(doc) };
-  });
-  /** The text the hook holds, and the document written as Markdown. */
-  const seen = useRef(text);
-  const written = useRef(initial.markdown);
+  const [initial] = useState(() => parseMarkdown(text));
 
   const editor = useEditor({
     extensions: EXTENSIONS,
-    content: initial.doc,
+    content: initial,
     autofocus: autoFocus ? 'end' : false,
     editorProps: EDITOR_PROPS,
     shouldRerenderOnTransaction: false,
     onUpdate: ({ editor }) => {
-      const next = serializeMarkdown(editor.getJSON());
+      const next = serializeDocument(editor.state.doc);
       // Plugins also change the document, without changing what it says.
       if (next === written.current) return;
       written.current = seen.current = next;
@@ -55,15 +49,21 @@ export default function RichText({ text, onChange, onUnsupported, autoFocus, key
     },
   });
 
+  // Also fills the block cache, so the first keystroke is as quick as the rest.
+  const [opened] = useState(() => serializeDocument(editor.state.doc));
+  /** The text the hook holds, and the document written as Markdown. */
+  const seen = useRef(text);
+  const written = useRef(opened);
+
   // Text changed elsewhere replaces the document, without saving or taking focus.
   useEffect(() => {
     if (text === seen.current) return;
     seen.current = text;
     if (!isLossless(text)) return onUnsupported();
-    const doc = parseMarkdown(text);
-    written.current = serializeMarkdown(doc);
     const { from, to } = editor.state.selection;
+    const doc = parseMarkdown(text);
     editor.chain().setMeta('addToHistory', false).setContent(doc, { emitUpdate: false }).run();
+    written.current = serializeDocument(editor.state.doc);
     const end = editor.state.doc.content.size;
     editor.commands.setTextSelection({ from: Math.min(from, end), to: Math.min(to, end) });
   }, [editor, text, onUnsupported]);

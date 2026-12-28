@@ -1,3 +1,4 @@
+import { marked } from 'marked';
 import { describe, expect, it } from 'vitest';
 import docxToMd from './docxToMd';
 import htmlToMd from './htmlToMd';
@@ -122,5 +123,156 @@ describe('docx to md', () => {
     const doc = new Document({ sections: [{ children: [new Paragraph({ children: [image] })] }] });
     const markdown = await text(docxToMd(await Packer.toBlob(doc), 'n'));
     expect(markdown).toBe('a red dot');
+  });
+});
+
+const links = (markdown: string) => {
+  const found: string[] = [];
+  marked.walkTokens(marked.lexer(markdown), (token) => {
+    if (token.type === 'link' || token.type === 'image') found.push(token.href as string);
+    if (token.type === 'html') found.push('raw html');
+  });
+  return found;
+};
+
+/** Inputs that have lost text before, beside ordinary ones. */
+const CORPUS = [
+  '<ul><li><input type="checkbox"> Buy milk<div>2 litres</div></li></ul>',
+  '<ul><li><input type="checkbox">a<ul><li><div>b</div></li></ul></li></ul>',
+  '<ul><li><label><input type="checkbox" checked> labelled</label> after</li></ul>',
+  '<ul data-type="taskList"><li data-type="taskItem">plain<div>more</div></li></ul>',
+  '<table><tr><td>Dear Ann<table><tr><td>Invoice 40</td><td>paid</td></tr></table>Regards</td></tr></table>',
+  '<table><tr><td><table><caption>Totals</caption><tr><td>one</td><td><table><tr><td>deep</td></tr></table></td></tr><tr><td>two</td></tr></table></td></tr></table>',
+  '<table><caption>Prices</caption><tr><th>h</th></tr><tr><td><ul><li>in a list</li></ul><h3>head</h3><pre>code</pre></td></tr></table>',
+  '<p>x = <math><mi>y</mi><mo>+</mo><mn>1</mn></math> end</p>',
+  '<h2>a<br>b</h2><dl><dt>term</dt><dd>meaning</dd></dl><figure><figcaption>caption</figcaption></figure>',
+  '<details><summary>more</summary>hidden</details><div>one<div>two</div>three</div>',
+];
+
+describe('html import keeps its text', () => {
+  it.each(CORPUS)('of %s', async (html) => {
+    const markdown = (await fromHtml(html)).replace(/\\/g, '');
+    const { body } = new DOMParser().parseFromString(sanitizeHtml(html), 'text/html');
+    const walker = document.createTreeWalker(body, NodeFilter.SHOW_TEXT);
+    const runs: string[] = [];
+    while (walker.nextNode()) {
+      runs.push(...walker.currentNode.textContent!.split(/\s+/).filter(Boolean));
+    }
+    expect(runs).not.toEqual([]);
+    for (const run of runs) expect(markdown).toContain(run);
+  });
+
+  it('keeps a task with all its text, and its state', async () => {
+    expect(await fromHtml(CORPUS[0])).toMatch(/^- \[ \] Buy milk\n\n {2}2 litres$/);
+    expect(await fromHtml(CORPUS[2])).toMatch(/^- \[x\] labelled after$/);
+  });
+
+  it('turns a table inside a table into lines of the outer cell', async () => {
+    const markdown = await fromHtml(CORPUS[4]);
+    expect(markdown).toContain('Dear Ann<br>Invoice 40 · paid<br>Regards');
+    expect(markdown).not.toContain('\\|');
+  });
+
+  it('keeps the characters of a formula, without its source', async () => {
+    expect(await fromHtml(CORPUS[7])).toBe('x = y+1 end');
+    expect(
+      await fromHtml(
+        '<math><semantics><mi>z</mi><annotation encoding="application/x-tex">zed</annotation></semantics></math>',
+      ),
+    ).toBe('z');
+  });
+
+  it('keeps the blank lines that open a code block', async () => {
+    // The first newline after `<pre>` is only layout, as in a browser.
+    expect(await fromHtml('<pre>\n\n\nx</pre>')).toBe('```\n\n\nx\n```');
+  });
+
+  it('keeps a heading on one line', async () => {
+    expect(await fromHtml('<h2>a<br>b</h2>')).toBe('## a b');
+  });
+});
+
+describe('html import writes safe Markdown', () => {
+  it.each([
+    ['<a href="https://x.example/a b.pdf">t</a>', 'https://x.example/a%20b.pdf'],
+    [
+      '<a href="https://ok.example/)[y](javascript:alert(1)">t</a>',
+      'https://ok.example/%29[y]%28javascript:alert%281%29',
+    ],
+    [
+      '<a href="https://ok.example" title=\'x") [y](javascript:alert(1)\'>t</a>',
+      'https://ok.example',
+    ],
+    ['<img src="https://ok.example/a (1).png" alt="p">', 'https://ok.example/a%20%281%29.png'],
+    [
+      '<img src="https://ok.example/c.png" alt="a\n\n&lt;img src=x onerror=alert(1)>">',
+      'https://ok.example/c.png',
+    ],
+  ])('for %s', async (html, href) => {
+    expect(links(await fromHtml(html))).toEqual([href]);
+  });
+
+  it('keeps no tel: link, which the editor would drop', async () => {
+    expect(await fromHtml('<a href="tel:123">call</a>')).toBe('call');
+  });
+
+  it('does not write bold twice into a header cell', async () => {
+    expect(await fromHtml('<table><tr><th><b>h</b></th></tr></table>')).not.toContain('**');
+  });
+});
+
+describe('html charset', () => {
+  const page = (meta: string, ...bytes: number[]) =>
+    new Blob([`<html><head>${meta}</head><body><p>`, new Uint8Array(bytes), '</p></body></html>']);
+  const privet = [0xcf, 0xf0, 0xe8, 0xe2, 0xe5, 0xf2];
+
+  it.each([
+    '<meta charset="windows-1251">',
+    '<meta http-equiv="Content-Type" content="text/html; charset=windows-1251">',
+  ])('follows %s', async (meta) => {
+    expect(await text(htmlToMd(page(meta, ...privet), 'n'))).toBe('Привет');
+  });
+
+  it('prefers a BOM, and reads an unknown or UTF-16 label as usual', async () => {
+    const bom = new Blob([new Uint8Array([0xef, 0xbb, 0xbf]), '<meta charset=windows-1251>é']);
+    expect(await text(htmlToMd(bom, 'n'))).toBe('é');
+    for (const label of ['nonsense', 'utf-16']) {
+      expect(await text(htmlToMd(page(`<meta charset=${label}>`, 0xc3, 0xa9), 'n'))).toBe('é');
+    }
+  });
+});
+
+const roundTrip = async (note: string) =>
+  text(docxToMd(await mdToDocx(new Blob([note]), 'n'), 'n'));
+
+describe('docx round trip', () => {
+  it.each([
+    ['blank lines in code', '```\n\na\n\n\nb\n```'],
+    ['adjacent code blocks', '```\na\n```\n\n```\nb\n```'],
+    ['a list from 7', '7. a\n8. b'],
+    ['numbers after a second paragraph', '1. x\n\nmore\n\n2. y'],
+    ['tasks', '- [ ] open\n- [x] done'],
+    ['a rule', 'a\n\n---\n\nb'],
+  ])('keeps %s', async (_, note) => {
+    expect(await roundTrip(note)).toBe(note);
+  });
+
+  it('keeps an item numbered after its second paragraph', async () => {
+    expect(await roundTrip('1. x\n\n   more\n\n2. y')).toBe('1. x\n\nmore\n\n2. y');
+  });
+
+  it('keeps nine levels of lists', async () => {
+    for (const marker of ['-', '1.']) {
+      const note = Array.from(
+        { length: 9 },
+        (_, i) => `${' '.repeat(i * (marker.length + 1))}${marker} level${i + 1}`,
+      ).join('\n');
+      expect(await roundTrip(note)).toBe(note);
+    }
+  });
+
+  it('counts a nested list on its own, and the outer one on', async () => {
+    const note = '1. a\n   1. b\n   2. c\n2. d\n   1. e';
+    expect(await roundTrip(note)).toBe(note);
   });
 });

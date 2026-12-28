@@ -101,3 +101,30 @@ describe('md to html', () => {
     expect(await run(markdown)).toContain('</html>');
   });
 });
+
+describe('line breaks, tasks and names', () => {
+  const html = async (markdown: string, name = 'n') =>
+    (await mdToHtml(new Blob([markdown]), name)).text();
+
+  it('keeps a line break in a table cell, and only that tag', async () => {
+    const out = await html('| x<br>y<br/>z<BR />w<br onload=x> |\n|---|');
+    expect(out).toContain('x<br>y<br>z<br>w&lt;br onload=x&gt;');
+  });
+
+  it('shows an empty task as a box', async () => {
+    const out = await html('- [ ]\n- [x]');
+    expect(out).not.toContain('[');
+    expect(out.match(/type="checkbox"/g)).toHaveLength(2);
+    expect(out.match(/checked/g)).toHaveLength(1);
+  });
+
+  it('keeps tel: links', async () => {
+    expect(await html('[call](tel:123)')).toContain('href="tel:123"');
+  });
+
+  it('escapes the file name in the title', async () => {
+    expect(await html('x', '</title><script>&"')).toContain(
+      '<title>&lt;/title&gt;&lt;script&gt;&amp;&quot;</title>',
+    );
+  });
+});

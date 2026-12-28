@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { convert, formatOf, targetsFor } from './registry';
+import source from './registry.ts?raw';
 
 describe('registry', () => {
   it('lists the targets of a note in menu order', () => {
@@ -39,4 +40,10 @@ describe('registry', () => {
       'Conversion not supported',
     );
   });
+});
+
+it('loads no converter or library before it is asked for', () => {
+  const statics = [...source.matchAll(/^(?:import|export)\s[^;]*?from\s+'([^']+)'/gm)];
+  expect(statics.map((match) => match[1])).toEqual(['../db/kinds']);
+  expect(source.match(/^import\s+'[^']+'/m)).toBeNull();
 });

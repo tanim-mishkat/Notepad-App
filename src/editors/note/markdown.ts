@@ -1,7 +1,9 @@
 import { generateHTML, generateJSON, getSchema, type JSONContent } from '@tiptap/core';
 import { MarkdownManager } from '@tiptap/markdown';
+import type { Node } from '@tiptap/pm/model';
 import { marked } from 'marked';
-import { AMP, GT, LOW, LT, noteExtensions, restoreText } from './extensions';
+import { mayShowDelimiters, narrowEmphasis, withoutEmphasis } from './emphasis';
+import { AMP, CLOSE, GT, LOW, LT, OPEN, noteExtensions, restoreText } from './extensions';
 
 const manager = new MarkdownManager({ extensions: noteExtensions });
 const schema = getSchema(noteExtensions);
@@ -9,8 +11,41 @@ const schema = getSchema(noteExtensions);
 // Throws if the editor could not hold this document as it is.
 const checkFits = (doc: JSONContent) => schema.nodeFromJSON(doc).check();
 
+// A bracket pair needs no escape when nothing around it can make it a link, a definition,
+// a footnote, a callout or a wiki link.
+const PAIR = /(^|[^[\]])\[([^![\]\n^][^[\]\n]*)?\](?![([\]:])/g;
+const TASK_BOX = /^\s*[xX]?\s*$/;
+
+const bareBrackets = (text: string) =>
+  text.replace(PAIR, (pair, before: string, inner = '', offset: number) => {
+    // At the start of a line `[x]` would be read back as a task.
+    const midLine = () => /\S[^\n]*$/.test(text.slice(0, offset + before.length));
+    return TASK_BOX.test(inner) && !midLine() ? pair : `${before}${OPEN}${inner}${CLOSE}`;
+  });
+
+const escapeChildren = (node: JSONContent): JSONContent =>
+  node.content ? { ...node, content: node.content.map(protect) } : node;
+
+const letters = (node: JSONContent): string =>
+  node.text?.replace(/\s+/g, '') ?? (node.content ?? []).map(letters).join('');
+
+/** Whether the block reads back with the same text, so no delimiter is showing. */
+function readsBack(block: JSONContent) {
+  const json = escapeChildren(block);
+  const markdown = restoreText(manager.renderNodeToMarkdown(json, { type: 'doc' }));
+  return letters(manager.parse(markdown)) === letters(block);
+}
+
+/** Emphasis that would come back as literal asterisks is narrowed, or failing that dropped. */
+function flanked(block: JSONContent): JSONContent {
+  if (!block.content || !mayShowDelimiters(block.content)) return block;
+  const narrowed = { ...block, content: narrowEmphasis(block.content) };
+  return readsBack(narrowed) ? narrowed : { ...block, content: withoutEmphasis(block.content) };
+}
+
 function protect(node: JSONContent): JSONContent {
   if (node.type === 'codeBlock') return node;
+  if (node.type === 'paragraph' || node.type === 'heading') return escapeChildren(flanked(node));
   if (node.type === 'text') {
     if (node.marks?.some((mark) => mark.type === 'code')) return node;
     const text = (node.text ?? '')
@@ -18,9 +53,11 @@ function protect(node: JSONContent): JSONContent {
       .replaceAll('<', LT)
       .replaceAll('>', GT)
       .replace(/([\p{L}\p{N}])_(?=[\p{L}\p{N}])/gu, `$1${LOW}`);
-    return { ...node, text };
+    // Brackets inside a link's own text stay escaped.
+    const linked = node.marks?.some((mark) => mark.type === 'link');
+    return { ...node, text: linked ? text : bareBrackets(text) };
   }
-  return node.content ? { ...node, content: node.content.map(protect) } : node;
+  return escapeChildren(node);
 }
 
 export function parseMarkdown(markdown: string): JSONContent {
@@ -28,8 +65,32 @@ export function parseMarkdown(markdown: string): JSONContent {
   return doc.content?.length ? doc : { type: 'doc', content: [{ type: 'paragraph' }] };
 }
 
+const trimBlankLines = (markdown: string) => markdown.replace(/^\n+|\n+$/g, '');
+
 export const serializeMarkdown = (doc: JSONContent): string =>
-  restoreText(manager.serialize(protect(doc))).replace(/^\n+|\n+$/g, '');
+  trimBlankLines(restoreText(manager.serialize(protect(doc))));
+
+// Nodes are immutable, so a block that is the same object writes the same Markdown.
+const written = new WeakMap<Node, string>();
+
+// No renderer of a top-level block looks at its neighbours: each is written alone.
+function writeBlock(block: Node): string {
+  let markdown = written.get(block);
+  if (markdown === undefined) {
+    const json = protect(block.toJSON() as JSONContent);
+    markdown = restoreText(manager.renderNodeToMarkdown(json, { type: 'doc' }));
+    written.set(block, markdown);
+  }
+  return markdown;
+}
+
+const BLANK = /^(?:\s|&nbsp;)*$/;
+
+/** `serializeMarkdown` for a live document, rewriting only the blocks that changed. */
+export function serializeDocument(doc: Node): string {
+  const markdown = doc.content.content.map(writeBlock).join('\n\n');
+  return BLANK.test(markdown) ? '' : trimBlankLines(markdown);
+}
 
 export const normalizeMarkdown = (markdown: string): string =>
   serializeMarkdown(parseMarkdown(markdown));

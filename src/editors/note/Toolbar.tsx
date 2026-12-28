@@ -3,24 +3,27 @@ import { useEditorState } from '@tiptap/react';
 import {
   Bold,
   Code,
-  Columns3,
   Heading,
+  Heading1,
+  Heading2,
+  Heading3,
+  Heading4,
+  Heading5,
+  Heading6,
   Italic,
   Link,
   List,
   ListChecks,
   ListOrdered,
   Redo2,
-  Rows3,
   SquareCode,
   Strikethrough,
   Table,
   TextQuote,
-  Trash2,
   Undo2,
   type LucideIcon,
 } from 'lucide-react';
-import { useRef, useState, type KeyboardEvent } from 'react';
+import { useEffect, useRef, useState, type KeyboardEvent } from 'react';
 import ActionList from '../../ui/ActionList';
 import { anchorFrom, type Anchor } from '../../ui/anchor';
 import Sheet from '../../ui/Sheet';
@@ -33,7 +36,12 @@ interface Tool {
   active?: boolean;
   disabled?: boolean;
   popup?: boolean;
+  /** Set apart from the tool before it. */
+  group?: boolean;
 }
+
+/** By level; 0 is a paragraph. */
+const HEADINGS = [Heading, Heading1, Heading2, Heading3, Heading4, Heading5, Heading6];
 
 const snapshot = ({ editor }: { editor: Editor }) => ({
   canUndo: editor.can().undo(),
@@ -74,6 +82,22 @@ export default function Toolbar({ editor, className }: { editor: Editor; classNa
   const [current, setCurrent] = useState(0);
   const bar = useRef<HTMLDivElement>(null);
 
+  useEffect(() => {
+    const row = bar.current!;
+    const mark = () => {
+      row.toggleAttribute('data-before', row.scrollLeft > 1);
+      row.toggleAttribute('data-after', row.scrollLeft + row.clientWidth < row.scrollWidth - 1);
+    };
+    mark();
+    row.addEventListener('scroll', mark, { passive: true });
+    const resized = window.ResizeObserver && new ResizeObserver(mark);
+    resized?.observe(row);
+    return () => {
+      row.removeEventListener('scroll', mark);
+      resized?.disconnect();
+    };
+  }, []);
+
   const open = (view: 'link' | 'table', anchor?: Anchor) =>
     setSheet(({ seq }) => ({ view, anchor, open: true, seq: seq + 1 }));
   const close = () => setSheet((previous) => ({ ...previous, open: false }));
@@ -84,9 +108,10 @@ export default function Toolbar({ editor, className }: { editor: Editor; classNa
     { label: 'Redo', icon: Redo2, run: () => chain().redo().run(), disabled: !state.canRedo },
     {
       label: 'Heading',
-      icon: Heading,
+      icon: HEADINGS[state.level ?? 0]!,
       run: () => cycleHeading(editor),
       active: state.level !== undefined,
+      group: true,
     },
     { label: 'Bold', icon: Bold, run: () => chain().toggleBold().run(), active: state.bold },
     {
@@ -106,6 +131,7 @@ export default function Toolbar({ editor, className }: { editor: Editor; classNa
       icon: List,
       run: () => chain().toggleBulletList().run(),
       active: state.bulletList,
+      group: true,
     },
     {
       label: 'Numbered list',
@@ -124,6 +150,7 @@ export default function Toolbar({ editor, className }: { editor: Editor; classNa
       icon: TextQuote,
       run: () => chain().toggleBlockquote().run(),
       active: state.blockquote,
+      group: true,
     },
     { label: 'Inline code', icon: Code, run: () => chain().toggleCode().run(), active: state.code },
     {
@@ -132,7 +159,14 @@ export default function Toolbar({ editor, className }: { editor: Editor; classNa
       run: () => chain().toggleCodeBlock().run(),
       active: state.codeBlock,
     },
-    { label: 'Link', icon: Link, run: () => open('link'), active: state.link, popup: true },
+    {
+      label: 'Link',
+      icon: Link,
+      run: () => open('link'),
+      active: state.link,
+      popup: true,
+      group: true,
+    },
     {
       label: 'Table',
       icon: Table,
@@ -145,20 +179,20 @@ export default function Toolbar({ editor, className }: { editor: Editor; classNa
     },
   ];
 
-  const tableAction = (label: string, icon: LucideIcon, run: () => void) => ({
+  // No icons: lucide has no matching pairs for adding and deleting rows and columns.
+  const tableAction = (label: string, run: () => void) => ({
     label,
-    icon,
     onClick: () => {
       close();
       run();
     },
   });
   const tableActions = [
-    tableAction('Add row', Rows3, () => chain().addRowAfter().run()),
-    tableAction('Add column', Columns3, () => chain().addColumnAfter().run()),
-    tableAction('Delete row', Rows3, () => chain().deleteRow().run()),
-    tableAction('Delete column', Columns3, () => chain().deleteColumn().run()),
-    tableAction('Delete table', Trash2, () => chain().deleteTable().run()),
+    tableAction('Add row', () => chain().addRowAfter().run()),
+    tableAction('Add column', () => chain().addColumnAfter().run()),
+    tableAction('Delete row', () => chain().deleteRow().run()),
+    tableAction('Delete column', () => chain().deleteColumn().run()),
+    tableAction('Delete table', () => chain().deleteTable().run()),
   ];
 
   // One tab stop; arrows move between the buttons.
@@ -183,10 +217,10 @@ export default function Toolbar({ editor, className }: { editor: Editor; classNa
         role="toolbar"
         aria-label="Formatting"
         onKeyDown={move}
-        className="flex overflow-x-auto [scrollbar-width:none]"
+        className="note-tools flex overflow-x-auto [scrollbar-width:none]"
       >
         <div className="mx-auto flex px-1">
-          {tools.map(({ label, icon: Icon, run, active, disabled, popup }, index) => (
+          {tools.map(({ label, icon: Icon, run, active, disabled, popup, group }, index) => (
             <button
               key={label}
               type="button"
@@ -200,7 +234,7 @@ export default function Toolbar({ editor, className }: { editor: Editor; classNa
               // Keeps the caret in the note and the keyboard up.
               onMouseDown={(event) => event.preventDefault()}
               onClick={(event) => !disabled && run(event.currentTarget)}
-              className="grid size-11 shrink-0 place-items-center rounded-xl text-text transition active:scale-[0.94] active:bg-surface-2 aria-disabled:opacity-40 aria-pressed:bg-accent/15 aria-pressed:text-accent"
+              className={`grid size-11 shrink-0 place-items-center rounded-xl text-text transition active:scale-[0.94] active:bg-surface-2 aria-disabled:opacity-40 aria-pressed:bg-accent/15 aria-pressed:text-accent ${group ? 'ml-2' : ''}`}
             >
               <Icon size={20} aria-hidden />
             </button>

@@ -1,6 +1,6 @@
 import { Marked, type Token, type Tokens } from 'marked';
 import { storable } from '../db/text';
-import { decodeEntities, externalUrl } from './shared';
+import { capNesting, decodeEntities, externalUrl, MAX_NESTING } from './shared';
 
 // Markdown as a small tree of blocks, built from marked's tokens for the txt, docx and pdf writers.
 
@@ -38,11 +38,11 @@ const marked = new Marked();
 export function parseBlocks(markdown: string): Block[] {
   // Control characters would make an invalid Word file.
   // eslint-disable-next-line no-control-regex
-  const source = storable(markdown).replace(/[\u0001-\u0008\u000b\u000c\u000e-\u001f]/g, '');
-  return toBlocks(marked.lexer(source));
+  const invalid = /[\u0001-\u0008\u000b\u000c\u000e-\u001f\ufffe\uffff]/g;
+  return toBlocks(marked.lexer(capNesting(storable(markdown).replace(invalid, ''))));
 }
 
-function toBlocks(tokens: Token[]): Block[] {
+function toBlocks(tokens: Token[], depth = 0): Block[] {
   return tokens.flatMap((token): Block[] => {
     const t = token as Tokens.Generic;
     switch (t.type) {
@@ -55,16 +55,21 @@ function toBlocks(tokens: Token[]): Block[] {
       }
       case 'code':
         return [{ type: 'code', text: t.text }];
-      case 'blockquote':
-        return [{ type: 'quote', blocks: toBlocks(t.tokens ?? []) }];
+      case 'blockquote': {
+        const blocks = toBlocks(t.tokens ?? [], depth + 1);
+        return depth < MAX_NESTING ? [{ type: 'quote', blocks }] : blocks;
+      }
       case 'list': {
         const list = token as Tokens.List;
+        if (depth >= MAX_NESTING) {
+          return list.items.flatMap((item) => toBlocks(item.tokens, depth + 1));
+        }
         return [
           {
             type: 'list',
             ordered: list.ordered,
             start: list.start === '' ? 1 : list.start,
-            items: list.items.map(toItem),
+            items: list.items.map((item) => toItem(item, depth + 1)),
           },
         ];
       }
@@ -84,11 +89,12 @@ function toBlocks(tokens: Token[]): Block[] {
   });
 }
 
-function toItem(item: Tokens.ListItem): ListItem {
+function toItem(item: Tokens.ListItem, depth: number): ListItem {
   // marked leaves a task with no text yet as a literal "[ ]".
   const empty = /^\[([ xX])\]\s*$/.exec(item.text);
   if (empty) return { checked: empty[1] !== ' ', blocks: [] };
-  return { checked: item.task ? !!item.checked : undefined, blocks: toBlocks(item.tokens) };
+  const checked = item.task ? !!item.checked : undefined;
+  return { checked, blocks: toBlocks(item.tokens, depth) };
 }
 
 function toSpans(tokens: Token[], style: Style = {}): Span[] {
@@ -112,7 +118,8 @@ function toSpans(tokens: Token[], style: Style = {}): Span[] {
         const alt = toSpans(t.tokens ?? [])
           .map((span) => span.text)
           .join('');
-        const href = externalUrl(decodeEntities(t.href)) ?? style.href;
+        // A linked picture goes where the link goes.
+        const href = style.href ?? externalUrl(decodeEntities(t.href));
         return [{ ...style, text: alt || '[image]', href }];
       }
       case 'checkbox':

@@ -1,5 +1,5 @@
 import { Marked } from 'marked';
-import { decodeEntities, escapeHtml, MIME, readText, safeUrl } from './shared';
+import { capNesting, decodeEntities, escapeHtml, MIME, readText, safeUrl } from './shared';
 import type { Convert } from './registry';
 
 const DATA_IMAGE = /^data:image\/(png|jpe?g|gif|webp);base64,[a-z\d+/=]+$/i;
@@ -9,8 +9,18 @@ const titleAttribute = (title: string | null | undefined) =>
 
 const marked = new Marked({
   renderer: {
-    // Raw HTML is shown as text, so it can never run.
-    html: ({ text, block }) => (block ? `<p>${escapeHtml(text.trim())}</p>\n` : escapeHtml(text)),
+    // Raw HTML is shown as text, so it can never run. A line break is how a note stores one.
+    html: ({ text, block }) => {
+      if (/^<br\s?\/?>$/i.test(text.trim())) return '<br>';
+      return block ? `<p>${escapeHtml(text.trim())}</p>\n` : escapeHtml(text);
+    },
+    // marked leaves a task with no text yet as a literal "[ ]".
+    listitem(item) {
+      const empty = !item.task && /^\[([ xX])\]\s*$/.exec(item.text);
+      if (!empty) return false;
+      const checked = empty[1] === ' ' ? '' : 'checked="" ';
+      return `<li><input ${checked}disabled="" type="checkbox"> </li>\n`;
+    },
     // marked passes text inside <script> and the like through unescaped: always escape it.
     text(token) {
       if ('escaped' in token) token.escaped = false;
@@ -52,7 +62,7 @@ li:has(> input), li:has(> p > input) { list-style: none; }
 `;
 
 const mdToHtml: Convert = async (input, name) => {
-  const body = marked.parse(await readText(input), { async: false });
+  const body = marked.parse(capNesting(await readText(input)), { async: false });
   const html = `<!doctype html>
 <html>
 <head>

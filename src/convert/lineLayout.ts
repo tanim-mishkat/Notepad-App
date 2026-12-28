@@ -24,19 +24,27 @@ export interface Line {
   baseline: number;
 }
 
-const words = new Intl.Segmenter(undefined, { granularity: 'word' });
-const graphemes = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
+const segmenters: Partial<Record<'word' | 'grapheme', Intl.Segmenter>> = {};
+
+/** `Intl.Segmenter`, or without it: words split at spaces, long ones at any code point. */
+export function segment(granularity: 'word' | 'grapheme', text: string): string[] {
+  if (typeof Intl.Segmenter !== 'function') {
+    return granularity === 'word' ? text.split(/(\s+)/).filter(Boolean) : Array.from(text);
+  }
+  const segmenter = (segmenters[granularity] ??= new Intl.Segmenter(undefined, { granularity }));
+  return Array.from(segmenter.segment(text), (part) => part.segment);
+}
 
 /** Pieces a line may break between; punctuation stays with its word. */
 function breakUnits(text: string): string[] {
   const units: string[] = [];
   let opening = false;
-  for (const { segment } of words.segment(text)) {
+  for (const word of segment('word', text)) {
     const last = units.at(-1);
-    const closing = /^[\p{Pe}\p{Pf}\p{Po}]+$/u.test(segment) && !!last && !/\s$/.test(last);
-    if (opening || closing) units[units.length - 1] += segment;
-    else units.push(segment);
-    opening = /^[\p{Ps}\p{Pi}]+$/u.test(segment);
+    const closing = /^[\p{Pe}\p{Pf}\p{Po}]+$/u.test(word) && !!last && !/\s$/.test(last);
+    if (opening || closing) units[units.length - 1] += word;
+    else units.push(word);
+    opening = /^[\p{Ps}\p{Pi}]+$/u.test(word);
   }
   return units;
 }
@@ -62,9 +70,9 @@ export function wrapText(text: string, width: number, measure: (text: string) =>
       continue;
     }
     // A word wider than the line is cut between characters.
-    for (const { segment } of graphemes.segment(unit)) {
-      if (line && measure(line + segment) > width) flush();
-      line += segment;
+    for (const character of segment('grapheme', unit)) {
+      if (line && measure(line + character) > width) flush();
+      line += character;
     }
   }
   if (line || !lines.length) flush();

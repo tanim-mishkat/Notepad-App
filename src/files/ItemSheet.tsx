@@ -78,10 +78,11 @@ function Content() {
         <KindGlyph kind={item.kind} />
         <h2 className="min-w-0 truncate font-semibold">{item.name}</h2>
       </div>
+      {view === 'export' && <h3 className="px-3 py-2 text-sm font-semibold text-text-2">Export</h3>}
       {view === 'rename' ? (
         <RenameForm item={item} onDone={closeSheet} />
       ) : view === 'export' ? (
-        <ActionList actions={exportActions(item)} autoFocus />
+        <ActionList actions={exportActions(item)} />
       ) : (
         <ActionList actions={itemActions(item)} />
       )}
