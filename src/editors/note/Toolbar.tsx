@@ -2,6 +2,7 @@ import type { Editor } from '@tiptap/core';
 import { useEditorState } from '@tiptap/react';
 import {
   Bold,
+  ChevronRight,
   Code,
   Heading,
   Heading1,
@@ -30,6 +31,8 @@ import Sheet from '../../ui/Sheet';
 import LinkForm from './LinkForm';
 
 interface Tool {
+  /** Stays the same when the label does not. */
+  id?: string;
   label: string;
   icon: LucideIcon;
   run: (trigger: HTMLElement) => void;
@@ -81,12 +84,16 @@ export default function Toolbar({ editor, className }: { editor: Editor; classNa
   }>({ view: 'link', open: false, seq: 0 });
   const [current, setCurrent] = useState(0);
   const bar = useRef<HTMLDivElement>(null);
+  /** Tools are off screen to the right. */
+  const [more, setMore] = useState(false);
 
   useEffect(() => {
     const row = bar.current!;
     const mark = () => {
       row.toggleAttribute('data-before', row.scrollLeft > 1);
-      row.toggleAttribute('data-after', row.scrollLeft + row.clientWidth < row.scrollWidth - 1);
+      const after = row.scrollLeft + row.clientWidth < row.scrollWidth - 1;
+      row.toggleAttribute('data-after', after);
+      setMore(after);
     };
     mark();
     row.addEventListener('scroll', mark, { passive: true });
@@ -102,15 +109,26 @@ export default function Toolbar({ editor, className }: { editor: Editor; classNa
     setSheet(({ seq }) => ({ view, anchor, open: true, seq: seq + 1 }));
   const close = () => setSheet((previous) => ({ ...previous, open: false }));
   const chain = () => editor.chain().focus();
+  // A table cell holds a line of text, so none of the block tools work in one.
+  const inCell = state.table;
+
+  function scrollOn() {
+    const row = bar.current!;
+    const still = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+    // About a screen of tools, keeping the last ones seen in view.
+    row.scrollBy({ left: row.clientWidth * 0.75, behavior: still ? 'auto' : 'smooth' });
+  }
 
   const tools: Tool[] = [
     { label: 'Undo', icon: Undo2, run: () => chain().undo().run(), disabled: !state.canUndo },
     { label: 'Redo', icon: Redo2, run: () => chain().redo().run(), disabled: !state.canRedo },
     {
-      label: 'Heading',
+      id: 'Heading',
+      label: state.level ? `Heading ${state.level}` : 'Heading',
       icon: HEADINGS[state.level ?? 0]!,
       run: () => cycleHeading(editor),
       active: state.level !== undefined,
+      disabled: inCell,
       group: true,
     },
     { label: 'Bold', icon: Bold, run: () => chain().toggleBold().run(), active: state.bold },
@@ -131,6 +149,7 @@ export default function Toolbar({ editor, className }: { editor: Editor; classNa
       icon: List,
       run: () => chain().toggleBulletList().run(),
       active: state.bulletList,
+      disabled: inCell,
       group: true,
     },
     {
@@ -138,18 +157,21 @@ export default function Toolbar({ editor, className }: { editor: Editor; classNa
       icon: ListOrdered,
       run: () => chain().toggleOrderedList().run(),
       active: state.orderedList,
+      disabled: inCell,
     },
     {
       label: 'Checklist',
       icon: ListChecks,
       run: () => chain().toggleTaskList().run(),
       active: state.taskList,
+      disabled: inCell,
     },
     {
       label: 'Quote',
       icon: TextQuote,
       run: () => chain().toggleBlockquote().run(),
       active: state.blockquote,
+      disabled: inCell,
       group: true,
     },
     { label: 'Inline code', icon: Code, run: () => chain().toggleCode().run(), active: state.code },
@@ -158,6 +180,7 @@ export default function Toolbar({ editor, className }: { editor: Editor; classNa
       icon: SquareCode,
       run: () => chain().toggleCodeBlock().run(),
       active: state.codeBlock,
+      disabled: inCell,
     },
     {
       label: 'Link',
@@ -212,34 +235,49 @@ export default function Toolbar({ editor, className }: { editor: Editor; classNa
 
   return (
     <div className={className}>
-      <div
-        ref={bar}
-        role="toolbar"
-        aria-label="Formatting"
-        onKeyDown={move}
-        className="note-tools flex overflow-x-auto [scrollbar-width:none]"
-      >
-        <div className="mx-auto flex px-1">
-          {tools.map(({ label, icon: Icon, run, active, disabled, popup, group }, index) => (
-            <button
-              key={label}
-              type="button"
-              aria-label={label}
-              title={label}
-              aria-pressed={active}
-              aria-disabled={disabled || undefined}
-              aria-haspopup={popup ? 'dialog' : undefined}
-              tabIndex={index === current ? 0 : -1}
-              onFocus={() => setCurrent(index)}
-              // Keeps the caret in the note and the keyboard up.
-              onMouseDown={(event) => event.preventDefault()}
-              onClick={(event) => !disabled && run(event.currentTarget)}
-              className={`grid size-11 shrink-0 place-items-center rounded-xl text-text transition active:scale-[0.94] active:bg-surface-2 aria-disabled:opacity-40 aria-pressed:bg-accent/15 aria-pressed:text-accent ${group ? 'ml-2' : ''}`}
-            >
-              <Icon size={20} aria-hidden />
-            </button>
-          ))}
+      <div className="relative">
+        <div
+          ref={bar}
+          role="toolbar"
+          aria-label="Formatting"
+          onKeyDown={move}
+          className="note-tools flex overflow-x-auto [scrollbar-width:none]"
+        >
+          <div className="mx-auto flex px-1">
+            {tools.map(({ id, label, icon: Icon, run, active, disabled, popup, group }, index) => (
+              <button
+                key={id ?? label}
+                type="button"
+                aria-label={label}
+                title={label}
+                aria-pressed={active}
+                aria-disabled={disabled || undefined}
+                aria-haspopup={popup ? 'dialog' : undefined}
+                tabIndex={index === current ? 0 : -1}
+                onFocus={() => setCurrent(index)}
+                // Keeps the caret in the note and the keyboard up.
+                onMouseDown={(event) => event.preventDefault()}
+                onClick={(event) => !disabled && run(event.currentTarget)}
+                className={`grid size-11 shrink-0 place-items-center rounded-xl text-text transition active:scale-[0.94] active:bg-surface-2 aria-disabled:opacity-40 aria-pressed:bg-accent/15 aria-pressed:text-accent ${group ? 'ml-2' : ''}`}
+              >
+                <Icon size={20} aria-hidden />
+              </button>
+            ))}
+          </div>
         </div>
+        {/* For pointers only: the arrow keys already reach every tool. */}
+        {more && (
+          <button
+            type="button"
+            tabIndex={-1}
+            aria-hidden
+            onMouseDown={(event) => event.preventDefault()}
+            onClick={scrollOn}
+            className="absolute inset-y-0 right-0 grid w-9 place-items-center text-text-2 active:text-text"
+          >
+            <ChevronRight size={18} />
+          </button>
+        )}
       </div>
 
       <Sheet

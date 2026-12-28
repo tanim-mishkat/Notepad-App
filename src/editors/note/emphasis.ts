@@ -3,59 +3,18 @@
 import type { JSONContent } from '@tiptap/core';
 
 const EMPHASIS = ['bold', 'italic', 'strike'];
-const INLINE = [...EMPHASIS, 'code', 'link'];
 const SPACE = /\s/u;
 const PUNCTUATION = /[\p{P}\p{S}]/u;
-const WORD = /[\p{L}\p{N}\p{M}]/u;
 const graphemes = new Intl.Segmenter();
 
 const has = (node: JSONContent | undefined, type: string) =>
   !!node?.marks?.some((mark) => mark.type === type);
 
-/** Marks that put brackets or backticks between a delimiter and the text. */
-const wrappers = (node?: JSONContent) =>
-  JSON.stringify(node?.marks?.filter((mark) => mark.type === 'code' || mark.type === 'link') ?? []);
-
 // What a delimiter sees: a line break or the edge is a space, an image is punctuation.
 const textOf = (node?: JSONContent) =>
-  !node || node.type === 'hardBreak' ? ' ' : (node.text ?? '!');
+  !node || node.type?.endsWith('Break') ? ' ' : (node.text ?? '!');
 const first = (node?: JSONContent) => String.fromCodePoint(textOf(node).codePointAt(0)!);
 const last = (node?: JSONContent) => Array.from(textOf(node).slice(-2)).at(-1)!;
-
-// Ranges that cross are written with HTML tags, inside which escapes are not read.
-function crosses(content: JSONContent[]): boolean {
-  const since: Record<string, number> = {};
-  return content.some((node, i) => {
-    const before = content[i - 1];
-    for (const type of INLINE) if (has(node, type) && !has(before, type)) since[type] = i;
-    return INLINE.some(
-      (ended) =>
-        has(before, ended) &&
-        !has(node, ended) &&
-        INLINE.some((open) => has(before, open) && has(node, open) && since[open]! > since[ended]!),
-    );
-  });
-}
-
-/** False when every delimiter is certain to be read back. Looks at boundaries only. */
-export function mayShowDelimiters(content: JSONContent[]): boolean {
-  // The parser is not reliable with nested delimiters, so those are tried out too.
-  const nested = content.some((node) => EMPHASIS.filter((type) => has(node, type)).length > 1);
-  if (nested || crosses(content)) return true;
-  for (let i = 0; i <= content.length; i++) {
-    const [before, after] = [content[i - 1], content[i]];
-    const toggled = EMPHASIS.filter((type) => has(before, type) !== has(after, type));
-    if (!toggled.length) continue;
-    // Nothing can start or stop inside backticks.
-    if (toggled.length > 1 || (has(before, 'code') && has(after, 'code'))) return true;
-    const opening = has(after, toggled[0]!);
-    const inner = opening ? first(after) : last(before);
-    const outer = opening ? last(before) : first(after);
-    if (SPACE.test(outer)) continue;
-    if (!WORD.test(inner) || wrappers(before) !== wrappers(after)) return true;
-  }
-  return false;
-}
 
 /** Takes a mark off the characters where its delimiter would not be read. */
 export function narrowEmphasis(content: JSONContent[]): JSONContent[] {
@@ -100,18 +59,7 @@ export function narrowEmphasis(content: JSONContent[]): JSONContent[] {
       while (to > from && !closes(to)) unmark(--to, type);
     }
   }
-
-  const merged: JSONContent[] = [];
-  for (const unit of units) {
-    const previous = merged.at(-1);
-    const joins =
-      unit.text !== undefined &&
-      previous?.text !== undefined &&
-      JSON.stringify(previous.marks ?? []) === JSON.stringify(unit.marks ?? []);
-    if (joins) previous.text += unit.text!;
-    else merged.push({ ...unit });
-  }
-  return merged;
+  return units;
 }
 
 export const withoutEmphasis = (content: JSONContent[]): JSONContent[] =>

@@ -7,8 +7,14 @@ import type * as Db from '../../db';
 import { createItem, getItem, type Item } from '../../db';
 import { TopBarSlot } from '../../ui/topBarSlot';
 import NoteEditor from './NoteEditor';
+import { exportItem } from '../../files/actions';
 
 const save = vi.hoisted(() => vi.fn());
+const saveFile = vi.hoisted(() => vi.fn());
+vi.mock('../../platform', async (importOriginal) => ({
+  ...(await importOriginal<object>()),
+  saveFile,
+}));
 vi.mock('../../db', async (importOriginal) => {
   const actual = await importOriginal<typeof Db>();
   save.mockImplementation(actual.saveNoteContent);
@@ -120,10 +126,11 @@ describe('NoteEditor', () => {
 
     fireEvent.click(toggle());
     fireEvent.click(screen.getByRole('button', { name: 'Switch', hidden: true }));
-    expect(box().textContent).toBe('kept');
+    // Nothing is deleted: the tags stay as text.
+    expect(box().textContent).toBe('<div class="x">kept</div>');
     fireEvent.click(toggle());
     fireEvent.click(toggle());
-    expect(box().textContent).toBe('kept');
+    expect(box().textContent).toBe(content);
 
     await flushOpenEditor(item.id);
     expect(save).not.toHaveBeenCalled();
@@ -172,5 +179,80 @@ describe('NoteEditor', () => {
     });
     await flushOpenEditor(item.id);
     expect((await stored(item.id)).content).toBe('![chart](https://example.com/c.png)\n\ntext!');
+  });
+
+  it('saves what is being typed before exporting the note', async () => {
+    const { item } = await open('first');
+    act(() => {
+      rich().commands.focus('end');
+      rich().commands.insertContent(' and last');
+    });
+    await exportItem(item.id, 'save');
+    const [blob] = saveFile.mock.lastCall as [Blob];
+    expect(await blob.text()).toBe('first and last');
+  });
+
+  it('restores the text as it was opened when the edit is undone', async () => {
+    const { item } = await open(LOOSE);
+    act(() => {
+      rich().commands.focus('end');
+      rich().commands.insertContent('!');
+    });
+    await flushOpenEditor(item.id);
+    expect((await stored(item.id)).content).not.toBe(LOOSE);
+    act(() => {
+      rich().commands.undo();
+    });
+    await flushOpenEditor(item.id);
+    expect((await stored(item.id)).content).toBe(LOOSE);
+  });
+
+  it('keeps text from elsewhere out of the undo history', async () => {
+    const { item, rerender } = await open('mine');
+    rerender(view({ ...item, content: 'theirs' }));
+    await waitFor(() => expect(box().textContent).toBe('theirs'));
+    act(() => {
+      rich().commands.undo();
+    });
+    expect(box().textContent).toBe('theirs');
+  });
+
+  it('ticks a checkbox with Space and leaves the focus on it', async () => {
+    const { item } = await open('- [ ] task');
+    const check = box().querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+    check.focus();
+    fireEvent.keyDown(check, { key: ' ' });
+    fireEvent.keyUp(check, { key: ' ' });
+    expect(check.checked).toBe(true);
+    expect(document.activeElement).toBe(check);
+    await flushOpenEditor(item.id);
+    expect((await stored(item.id)).content).toBe('- [x] task');
+  });
+
+  it('offers no block tools inside a table cell', async () => {
+    await open('| a |\n| --- |\n| b |');
+    act(() => {
+      rich().commands.focus('start');
+    });
+    for (const name of ['Heading', 'Bullet list', 'Numbered list', 'Checklist', 'Code block']) {
+      const tool = screen.getByRole('button', { name });
+      await waitFor(() => expect(tool.getAttribute('aria-disabled')).toBe('true'));
+    }
+  });
+
+  it('keeps a table whole when a divider is typed in a cell', async () => {
+    await open('| a |\n| --- |\n| |');
+    act(() => {
+      rich().commands.focus('start');
+      for (const char of '--- ') {
+        const { view } = rich();
+        const { from, to } = view.state.selection;
+        const insert = () => view.state.tr.insertText(char, from, to);
+        const handled = view.someProp('handleTextInput', (f) => f(view, from, to, char, insert));
+        if (!handled) view.dispatch(insert());
+      }
+    });
+    expect(box().querySelectorAll('table')).toHaveLength(1);
+    expect(box().querySelector('hr')).toBeNull();
   });
 });

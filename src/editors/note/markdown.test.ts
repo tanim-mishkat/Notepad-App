@@ -1,16 +1,12 @@
 // @vitest-environment jsdom
-import { getSchema, type JSONContent } from '@tiptap/core';
+import { generateHTML, getSchema, type JSONContent } from '@tiptap/core';
 import { describe, expect, it } from 'vitest';
 import { noteExtensions } from './extensions';
-import {
-  htmlToMarkdown,
-  isLossless,
-  markdownToHtml,
-  normalizeMarkdown,
-  parseMarkdown,
-  serializeMarkdown,
-} from './markdown';
+import { htmlToMarkdown, isLossless, parseMarkdown, serializeMarkdown } from './markdown';
 import { toLinkHref } from './links';
+
+const normalizeMarkdown = (markdown: string) => serializeMarkdown(parseMarkdown(markdown));
+const markdownToHtml = (markdown: string) => generateHTML(parseMarkdown(markdown), noteExtensions);
 
 const FIXTURE = `# Title
 
@@ -103,7 +99,7 @@ describe('Markdown round trip', () => {
   });
 
   it('keeps blank lines and backticks inside code blocks', () => {
-    for (const source of ['one\n\n\n\n\n\ntwo', '````\n```\nx\n```\n````']) {
+    for (const source of ['```\none\n\n\n\n\n\ntwo\n```', '````\n```\nx\n```\n````']) {
       expect(normalizeMarkdown(source)).toBe(source);
     }
   });
@@ -132,8 +128,6 @@ describe('Markdown round trip', () => {
     ['link definitions', '[//]: # (hidden)\n\ntext'],
     ['wiki links', 'see [[Other note]]'],
     ['callouts', '> [!NOTE]\n> text'],
-    ['linked images', '[![badge](b.png)](https://example.com)'],
-    ['entities it cannot keep', 'a &copy; b'],
   ])('flags %s as unsupported', (_, source) => {
     expect(isLossless(source)).toBe(false);
   });
@@ -258,5 +252,15 @@ describe('emphasis next to punctuation', () => {
         typed.join('').replace(/\s/g, ''),
       );
     }
+  });
+});
+
+describe('thousands of unclosed asterisks', () => {
+  // Matching them up takes quadratic time, so they are read as the characters they are.
+  it('are read as typed, in source mode', () => {
+    const text = '*a '.repeat(30_000).trim();
+    expect(isLossless(text)).toBe(false);
+    const [paragraph] = parseMarkdown(text).content!;
+    expect(paragraph!.content).toEqual([{ type: 'text', text }]);
   });
 });

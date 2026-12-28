@@ -1,99 +1,16 @@
-import { generateHTML, generateJSON, getSchema, type JSONContent } from '@tiptap/core';
-import { MarkdownManager } from '@tiptap/markdown';
-import type { Node } from '@tiptap/pm/model';
-import { marked } from 'marked';
-import { mayShowDelimiters, narrowEmphasis, withoutEmphasis } from './emphasis';
-import { AMP, CLOSE, GT, LOW, LT, OPEN, noteExtensions, restoreText } from './extensions';
+import { generateJSON, getSchema, type JSONContent } from '@tiptap/core';
+import { marked, type Token } from 'marked';
+import { noteExtensions } from './extensions';
+import { BREAK_BLOCK, FRAGILE, decode, defuse, lex, prose, readDocument } from './read';
+import { writeDocument } from './write';
 
-const manager = new MarkdownManager({ extensions: noteExtensions });
 const schema = getSchema(noteExtensions);
 
-// Throws if the editor could not hold this document as it is.
-const checkFits = (doc: JSONContent) => schema.nodeFromJSON(doc).check();
-
-// A bracket pair needs no escape when nothing around it can make it a link, a definition,
-// a footnote, a callout or a wiki link.
-const PAIR = /(^|[^[\]])\[([^![\]\n^][^[\]\n]*)?\](?![([\]:])/g;
-const TASK_BOX = /^\s*[xX]?\s*$/;
-
-const bareBrackets = (text: string) =>
-  text.replace(PAIR, (pair, before: string, inner = '', offset: number) => {
-    // At the start of a line `[x]` would be read back as a task.
-    const midLine = () => /\S[^\n]*$/.test(text.slice(0, offset + before.length));
-    return TASK_BOX.test(inner) && !midLine() ? pair : `${before}${OPEN}${inner}${CLOSE}`;
-  });
-
-const escapeChildren = (node: JSONContent): JSONContent =>
-  node.content ? { ...node, content: node.content.map(protect) } : node;
-
-const letters = (node: JSONContent): string =>
-  node.text?.replace(/\s+/g, '') ?? (node.content ?? []).map(letters).join('');
-
-/** Whether the block reads back with the same text, so no delimiter is showing. */
-function readsBack(block: JSONContent) {
-  const json = escapeChildren(block);
-  const markdown = restoreText(manager.renderNodeToMarkdown(json, { type: 'doc' }));
-  return letters(manager.parse(markdown)) === letters(block);
-}
-
-/** Emphasis that would come back as literal asterisks is narrowed, or failing that dropped. */
-function flanked(block: JSONContent): JSONContent {
-  if (!block.content || !mayShowDelimiters(block.content)) return block;
-  const narrowed = { ...block, content: narrowEmphasis(block.content) };
-  return readsBack(narrowed) ? narrowed : { ...block, content: withoutEmphasis(block.content) };
-}
-
-function protect(node: JSONContent): JSONContent {
-  if (node.type === 'codeBlock') return node;
-  if (node.type === 'paragraph' || node.type === 'heading') return escapeChildren(flanked(node));
-  if (node.type === 'text') {
-    if (node.marks?.some((mark) => mark.type === 'code')) return node;
-    const text = (node.text ?? '')
-      .replaceAll('&', AMP)
-      .replaceAll('<', LT)
-      .replaceAll('>', GT)
-      .replace(/([\p{L}\p{N}])_(?=[\p{L}\p{N}])/gu, `$1${LOW}`);
-    // Brackets inside a link's own text stay escaped.
-    const linked = node.marks?.some((mark) => mark.type === 'link');
-    return { ...node, text: linked ? text : bareBrackets(text) };
-  }
-  return escapeChildren(node);
-}
-
-export function parseMarkdown(markdown: string): JSONContent {
-  const doc = manager.parse(markdown);
-  return doc.content?.length ? doc : { type: 'doc', content: [{ type: 'paragraph' }] };
-}
-
-const trimBlankLines = (markdown: string) => markdown.replace(/^\n+|\n+$/g, '');
-
+export const parseMarkdown = readDocument;
+/** `serializeMarkdown` for a live document, rewriting only the lines that changed. */
+export const serializeDocument = writeDocument;
 export const serializeMarkdown = (doc: JSONContent): string =>
-  trimBlankLines(restoreText(manager.serialize(protect(doc))));
-
-// Nodes are immutable, so a block that is the same object writes the same Markdown.
-const written = new WeakMap<Node, string>();
-
-// No renderer of a top-level block looks at its neighbours: each is written alone.
-function writeBlock(block: Node): string {
-  let markdown = written.get(block);
-  if (markdown === undefined) {
-    const json = protect(block.toJSON() as JSONContent);
-    markdown = restoreText(manager.renderNodeToMarkdown(json, { type: 'doc' }));
-    written.set(block, markdown);
-  }
-  return markdown;
-}
-
-const BLANK = /^(?:\s|&nbsp;)*$/;
-
-/** `serializeMarkdown` for a live document, rewriting only the blocks that changed. */
-export function serializeDocument(doc: Node): string {
-  const markdown = doc.content.content.map(writeBlock).join('\n\n');
-  return BLANK.test(markdown) ? '' : trimBlankLines(markdown);
-}
-
-export const normalizeMarkdown = (markdown: string): string =>
-  serializeMarkdown(parseMarkdown(markdown));
+  writeDocument(schema.nodeFromJSON(doc));
 
 export function htmlToMarkdown(html: string): string {
   const { body } = new DOMParser().parseFromString(html, 'text/html');
@@ -104,49 +21,100 @@ export function htmlToMarkdown(html: string): string {
   return serializeMarkdown(generateJSON(body.innerHTML, noteExtensions));
 }
 
-export const markdownToHtml = (markdown: string): string =>
-  generateHTML(parseMarkdown(markdown), noteExtensions);
+const INLINE = /^(A|STRONG|EM|DEL|CODE)$/;
 
-const BLOCK_EDGES =
-  /\s*(<\/?(?:p|ul|ol|li|h[1-6]|blockquote|pre|table|thead|tbody|tr|th|td|hr|br)\b[^>]*>)\s*/g;
-
-const render = (markdown: string) =>
-  new DOMParser().parseFromString(marked.parse(markdown, { async: false }), 'text/html').body;
-
-// What a reader sees, ignoring differences in spelling such as loose and tight lists.
-function canonical(body: HTMLElement): string {
+// What a reader sees, ignoring differences in spelling: loose and tight lists, and the
+// order in which emphasis and links are nested.
+function canonical(markdown: string): string {
+  const html = marked.parse(markdown, { async: false });
+  const { body } = new DOMParser().parseFromString(html, 'text/html');
   body.querySelectorAll('li').forEach((item) => {
     const paragraphs = item.querySelectorAll(':scope > p');
     if (paragraphs.length === 1) paragraphs[0]?.replaceWith(...paragraphs[0].childNodes);
   });
-  const walker = document.createTreeWalker(body, NodeFilter.SHOW_TEXT);
-  while (walker.nextNode()) {
-    const text = walker.currentNode as Text;
-    if (!text.parentElement?.closest('pre')) text.data = text.data.replace(/\s+/g, ' ');
-  }
-  return body.innerHTML.replace(BLOCK_EDGES, '$1');
+
+  const out: string[] = [];
+  /** The text since the last block tag, in pieces of one set of marks each. */
+  let line: [marks: string, text: string][] = [];
+  const say = (text: string, marks: string) => {
+    const previous = line.at(-1);
+    if (previous?.[0] === marks) previous[1] += text;
+    else line.push([marks, text]);
+  };
+  // Blanks next to a block tag do not show, outside `pre`.
+  const flush = (pre: boolean) => {
+    if (!pre) {
+      for (const piece of line) piece[1] = piece[1].replace(/\s+/g, ' ');
+      if (line[0]) line[0][1] = line[0][1].trimStart();
+      const last = line.at(-1);
+      if (last) last[1] = last[1].trimEnd();
+    }
+    for (const [marks, text] of line) if (text) out.push(`${marks}${JSON.stringify(text)}`);
+    line = [];
+  };
+  const attributes = (element: Element) =>
+    [...element.attributes]
+      // A line break in alt text shows as a space.
+      .map(({ name, value }) => ` ${name}=${JSON.stringify(value.replace(/\s+/g, ' '))}`)
+      .join('');
+
+  const walk = (node: Node, marks: string[], pre: boolean) => {
+    if (node instanceof Text) return say(node.data, [...new Set(marks)].sort().join());
+    const element = node as Element;
+    const inline = !pre && INLINE.test(element.tagName);
+    const name = `${element.tagName}${attributes(element)}`;
+    if (!inline) {
+      flush(pre);
+      out.push(`<${name}>`);
+    }
+    const within = inline ? [...marks, name] : marks;
+    const code = pre || element.tagName === 'PRE';
+    element.childNodes.forEach((child) => walk(child, within, code));
+    if (!inline) {
+      flush(code);
+      out.push('</>');
+    }
+  };
+  walk(body, [], false);
+  return out.join('');
 }
 
-// Reads the same after escaping, but no longer works elsewhere: footnotes, maths,
-// wiki links and callouts.
-const FRAGILE = /\[\^[^\]\s]+\]|\$\$|\$[^$\n]*[\\_^{][^$\n]*\$|\[\[[^\]\n]+\]\]|\[![a-z]+\]/i;
+// Every letter and digit of the source, list numbers and checkboxes aside: the writer
+// renumbers lists. It knows nothing of the parser, so it catches what the parser drops.
+export function letters(markdown: string): string {
+  // Escapes go first, so both sides have the same numbers taken for list numbers.
+  const text = markdown
+    .replace(/<br\s*\/?>/gi, ' ')
+    .replace(/\\(?=[^\p{L}\p{N}\s])/gu, '')
+    // A link that only repeats its address is the same as the address alone.
+    .replace(/\[([^[\]\n]+)\]\(<?(?:https?:\/\/|mailto:)?\1>?\)/g, '$1')
+    // The dot keeps a number after a checkbox from looking like a list number.
+    .replace(/^[ \t>]*(?:(?:[-+*]|\d{1,9}[.)])[ \t]+)*\[[ xX]\](?=\s|$)/gm, '\u00b7')
+    .replace(/^([ \t>]*(?:[-+*][ \t]+)*)\d{1,9}(?=[.)](?:\s|$))/gm, '$1');
+  return (decode(text).match(/[\p{L}\p{N}]/gu) ?? []).join('');
+}
 
-// False when rich editing would drop or change something in this note.
+const FRONT_MATTER = /^\uFEFF?---[ \t]*\r?\n[\s\S]*?\r?\n(?:---|\.\.\.)[ \t]*(?:\r?\n|$)/;
+
+/** False when rich editing would drop or change something in this note. */
 export function isLossless(markdown: string): boolean {
-  if (/^\uFEFF?---[ \t]*\r?\n[\s\S]*?\r?\n(?:---|\.\.\.)[ \t]*(?:\r?\n|$)/.test(markdown))
-    return false;
-  // Link definitions render as nothing, so comparing output cannot catch their loss.
-  if (Object.keys(marked.lexer(markdown).links).length > 0) return false;
-
-  const original = render(markdown);
-  const prose = original.cloneNode(true) as HTMLElement;
-  prose.querySelectorAll('pre, code').forEach((code) => code.remove());
-  if (FRAGILE.test(prose.textContent ?? '')) return false;
-
+  if (FRONT_MATTER.test(markdown) || defuse(markdown) !== markdown) return false;
   try {
-    const doc = parseMarkdown(markdown);
-    checkFits(doc);
-    return canonical(original) === canonical(render(serializeMarkdown(doc)));
+    const tokens = lex(markdown);
+    // Link definitions render as nothing, so comparing output cannot catch their loss.
+    if (Object.keys(tokens.links).length > 0 || FRAGILE.test(prose(tokens))) return false;
+    // Rendering drops or moves stray tags, and both sides alike.
+    let html = false;
+    marked.walkTokens(tokens, (token: Token) => {
+      html ||= token.type === 'html' && !BREAK_BLOCK.test(token.raw);
+    });
+    if (html) return false;
+
+    const doc = schema.nodeFromJSON(parseMarkdown(markdown));
+    // Throws if the editor could not hold this document as it is.
+    doc.check();
+    const written = writeDocument(doc);
+    return letters(markdown) === letters(written) && canonical(markdown) === canonical(written);
   } catch {
     return false;
   }
