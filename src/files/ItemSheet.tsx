@@ -6,13 +6,14 @@ import Sheet from '../ui/Sheet';
 import { toast } from '../ui/toast';
 import Confirm from './Confirm';
 import { toastError } from './errors';
-import { itemActions } from './itemActions';
+import { exportActions, itemActions } from './itemActions';
 import MovePicker from './MovePicker';
 import RenameForm from './RenameForm';
-import { closeSheet, useItemSheet } from './sheetStore';
+import { closeSheet, useItemSheet, type SheetView } from './sheetStore';
 
 const LABELS = {
   actions: 'Actions',
+  export: 'Export',
   rename: 'Rename',
   move: 'Move',
   purge: 'Delete forever',
@@ -36,6 +37,9 @@ function sheetFailed() {
   closeSheet();
   toast('That could not be loaded. Try again.');
 }
+
+/** The views that open as a menu on desktop. */
+const isMenu = (view: SheetView) => view === 'actions' || view === 'export';
 
 function Content() {
   const { view, items, anchor, onDone } = useItemSheet();
@@ -69,15 +73,16 @@ function Content() {
     <div data-kind={item.kind}>
       {/* A desktop menu sits next to its item, so it needs no title. */}
       <div
-        className={`flex items-center gap-3 px-2 py-2 ${
-          anchor && view === 'actions' ? 'md:hidden' : ''
-        }`}
+        className={`flex items-center gap-3 px-2 py-2 ${anchor && isMenu(view) ? 'md:hidden' : ''}`}
       >
         <KindGlyph kind={item.kind} />
         <h2 className="min-w-0 truncate font-semibold">{item.name}</h2>
       </div>
+      {view === 'export' && <h3 className="px-3 py-2 text-sm font-semibold text-text-2">Export</h3>}
       {view === 'rename' ? (
         <RenameForm item={item} onDone={closeSheet} />
+      ) : view === 'export' ? (
+        <ActionList actions={exportActions(item)} />
       ) : (
         <ActionList actions={itemActions(item)} />
       )}
@@ -92,7 +97,7 @@ export default function ItemSheet() {
       open={open}
       onClose={closeSheet}
       label={LABELS[view]}
-      anchor={view === 'actions' ? anchor : null}
+      anchor={isMenu(view) ? anchor : null}
     >
       <ErrorBoundary key={seq} fallback={null} onError={sheetFailed}>
         <Content />

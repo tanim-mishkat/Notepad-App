@@ -14,7 +14,10 @@ function guessUtf16(bytes: Uint8Array): string | undefined {
   if (high > 0.4 && low < 0.05) return 'utf-16be';
 }
 
-/** Decodes a text file: UTF-16 by its BOM or its pattern, else UTF-8, else Windows-1252. */
+/**
+ * Decodes a text file: UTF-16 by its BOM or its pattern, else UTF-8 (a few broken bytes
+ * become U+FFFD), else Windows-1252.
+ */
 export const decodeText = (buffer: ArrayBuffer): string => decode(buffer).replaceAll('\0', '');
 
 function decode(buffer: ArrayBuffer): string {
@@ -31,6 +34,18 @@ function decode(buffer: ArrayBuffer): string {
   try {
     return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
   } catch {
-    return new TextDecoder('windows-1252').decode(bytes);
+    const text = new TextDecoder('utf-8').decode(bytes);
+    return looksLikeUtf8(text) ? text : new TextDecoder('windows-1252').decode(bytes);
   }
+}
+
+/** Other encodings hardly ever form valid UTF-8 sequences; a damaged file has mostly them. */
+function looksLikeUtf8(text: string): boolean {
+  let valid = 0;
+  let broken = 0;
+  for (const character of text) {
+    if (character === '\ufffd') broken++;
+    else if (character > '\x7f') valid++;
+  }
+  return valid > broken * 4;
 }

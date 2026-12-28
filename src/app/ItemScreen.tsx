@@ -1,6 +1,6 @@
 import { useLiveQuery } from 'dexie-react-hooks';
 import { Ellipsis } from 'lucide-react';
-import { lazy, Suspense, type ComponentType } from 'react';
+import { lazy, Suspense, useState, type ComponentType } from 'react';
 import { Redirect } from 'wouter';
 import { getItem, type Item, type Kind } from '../db';
 import { openSheet, useActionsOpen } from '../files/sheetStore';
@@ -8,8 +8,9 @@ import { anchorFrom } from '../ui/anchor';
 import EmptyState from '../ui/EmptyState';
 import IconButton from '../ui/IconButton';
 import TopBar from '../ui/TopBar';
+import { TopBarSlot } from '../ui/topBarSlot';
 
-const NotePlain = lazy(() => import('./NotePlain'));
+const NoteEditor = lazy(() => import('../editors/note/NoteEditor'));
 const ImageView = lazy(() => import('./ImageView'));
 const FileSummary = lazy(() => import('./FileSummary'));
 
@@ -20,7 +21,7 @@ function FolderRedirect({ item }: { item: Item }) {
 /** One viewer per kind; editors replace entries here. */
 const VIEWERS: Record<Kind, ComponentType<{ item: Item }>> = {
   folder: FolderRedirect,
-  note: NotePlain,
+  note: NoteEditor,
   image: ImageView,
   pdf: FileSummary,
   doc: FileSummary,
@@ -32,6 +33,7 @@ export default function ItemScreen({ id }: { id: string }) {
   // Wrapped, to tell "still loading" from "no such item".
   const result = useLiveQuery(async () => ({ item: await getItem(id) }), [id]);
   const menuOpen = useActionsOpen(id);
+  const [slot, setSlot] = useState<HTMLElement | null>(null);
   if (!result) return null;
 
   const { item } = result;
@@ -62,20 +64,25 @@ export default function ItemScreen({ id }: { id: string }) {
           </h1>
         }
         actions={
-          <IconButton
-            icon={Ellipsis}
-            label="More"
-            aria-haspopup="dialog"
-            aria-expanded={menuOpen}
-            onClick={(event) =>
-              openSheet('actions', [item], { anchor: anchorFrom(event.currentTarget) })
-            }
-          />
+          <>
+            <div ref={setSlot} className="contents" />
+            <IconButton
+              icon={Ellipsis}
+              label="More"
+              aria-haspopup="dialog"
+              aria-expanded={menuOpen}
+              onClick={(event) =>
+                openSheet('actions', [item], { anchor: anchorFrom(event.currentTarget) })
+              }
+            />
+          </>
         }
       />
-      <Suspense fallback={null}>
-        <Viewer key={item.id} item={item} />
-      </Suspense>
+      <TopBarSlot value={slot}>
+        <Suspense fallback={null}>
+          <Viewer key={item.id} item={item} />
+        </Suspense>
+      </TopBarSlot>
     </div>
   );
 }

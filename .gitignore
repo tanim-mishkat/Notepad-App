@@ -21,3 +21,6 @@ coverage
 .DS_Store
 *.suo
 *.sw?
+
+# Design review screenshots
+.impeccable/review/

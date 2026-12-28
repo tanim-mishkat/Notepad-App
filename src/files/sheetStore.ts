@@ -2,7 +2,7 @@ import { create } from 'zustand';
 import type { Item } from '../db';
 import type { Anchor } from '../ui/anchor';
 
-export type SheetView = 'actions' | 'rename' | 'move' | 'purge' | 'empty';
+export type SheetView = 'actions' | 'export' | 'rename' | 'move' | 'purge' | 'empty';
 
 interface SheetOptions {
   /** Opens the actions as a menu here on desktop. */
@@ -38,6 +38,9 @@ export const openSheet = (view: SheetView, items: Item[] = [], options: SheetOpt
 
 export const closeSheet = () => useItemSheet.setState({ open: false });
 
-/** True while the actions menu of this item is open. */
+/** True while the actions menu of this item, or its export list, is open. */
 export const useActionsOpen = (id: string) =>
-  useItemSheet(({ open, view, items }) => open && view === 'actions' && items[0]?.id === id);
+  useItemSheet(
+    ({ open, view, items }) =>
+      open && (view === 'actions' || view === 'export') && items[0]?.id === id,
+  );

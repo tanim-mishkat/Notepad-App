@@ -37,3 +37,9 @@ describe('decodeText', () => {
 it('storable removes only what the server refuses', () => {
   expect(storable('a\0b 😀 \ud83d! \ude00')).toBe('ab 😀 \ufffd! \ufffd');
 });
+
+it('keeps a UTF-8 text with a damaged byte as UTF-8', () => {
+  const bytes = new TextEncoder().encode('বাংলা লেখা café');
+  const damaged = Uint8Array.from([...bytes, 0xff, ...bytes]);
+  expect(decodeText(damaged.buffer)).toBe('বাংলা লেখা café\ufffdবাংলা লেখা café');
+});
