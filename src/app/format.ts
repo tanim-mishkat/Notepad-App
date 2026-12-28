@@ -1,10 +1,18 @@
+const KB = 1000;
 const UNITS = ['B', 'KB', 'MB', 'GB', 'TB'];
-const number = new Intl.NumberFormat('en', { maximumFractionDigits: 1 });
 const relative = new Intl.RelativeTimeFormat('en', { style: 'short' });
 
+/**
+ * A size in thousands, as size limits and file managers count. Cut, never rounded up: a
+ * file under a limit of "500 KB" reads under it, and reads the same wherever it is shown.
+ */
 export function formatBytes(bytes: number): string {
-  const unit = bytes < 1 ? 0 : Math.min(Math.floor(Math.log2(bytes) / 10), UNITS.length - 1);
-  return `${number.format(bytes / 1024 ** unit)} ${UNITS[unit]}`;
+  let unit = 0;
+  while (unit < UNITS.length - 1 && bytes >= KB ** (unit + 1)) unit++;
+  // In whole tenths, so that no fraction is rounded on the way.
+  const tenths = Math.floor((bytes * 10) / KB ** unit);
+  const fine = unit > 0 && tenths < (unit === 1 ? 100 : 1000);
+  return `${fine ? tenths / 10 : Math.floor(tenths / 10)} ${UNITS[unit]}`;
 }
 
 export function formatRelativeTime(time: number, now = Date.now()): string {

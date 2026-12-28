@@ -114,6 +114,13 @@ function fileName({ kind, name }: Item): string {
 const asFile = ({ item, blob }: { item: Item; blob: Blob }) =>
   new File([blob], fileName(item), { type: blob.type });
 
+/** Hands bytes to the device and says so. Resolves false if the user cancelled. */
+export async function deliver(blob: Blob, name: string, mode: 'share' | 'save') {
+  const done = await (mode === 'share' ? shareFile(blob, name) : saveFile(blob, name));
+  if (done) toast(done === 'shared' ? 'Shared' : 'Saved');
+  return !!done;
+}
+
 export async function exportItem(id: string, mode: 'share' | 'save') {
   try {
     const source = await readItem(id);
@@ -121,9 +128,7 @@ export async function exportItem(id: string, mode: 'share' | 'save') {
     const { item, blob } = source;
     // A text note keeps its own extension when shared as it is.
     const name = item.kind === 'note' && formatOf(item.name) === 'txt' ? item.name : fileName(item);
-    // False means the user cancelled, which needs no message.
-    const done = await (mode === 'share' ? shareFile(blob, name) : saveFile(blob, name));
-    if (done) toast(done === 'shared' ? 'Shared' : 'Saved');
+    await deliver(blob, name, mode);
   } catch (error) {
     toastError(
       error,
@@ -138,8 +143,8 @@ export async function exportAs(id: string, to: Format) {
     if (!source) return;
     const output = await convert(asFile(source), to);
     if (await saveFile(output, output.name)) toast('Saved');
-  } catch {
-    toast('Could not export this file.');
+  } catch (error) {
+    toastError(error, 'Could not export this file.');
   }
 }
 

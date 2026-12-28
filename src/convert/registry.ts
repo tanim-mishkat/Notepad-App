@@ -13,6 +13,19 @@ interface Converter {
   load: () => Promise<{ default: Convert }>;
 }
 
+const IMAGE_TARGETS = ['jpg', 'png', 'webp', 'avif'] as const;
+// `jpeg` and `jfif` are read as `jpg`, see `ALIASES`.
+const IMAGE_SOURCES = ['jpg', 'png', 'webp', 'avif', 'gif', 'bmp', 'svg', 'heic', 'heif'];
+
+/** Every image into every other image format. */
+const IMAGE_CONVERTERS: Converter[] = IMAGE_SOURCES.flatMap((from) =>
+  IMAGE_TARGETS.filter((to) => to !== from).map((to) => ({
+    from,
+    to,
+    load: async () => ({ default: (await import('./imageConvert')).imageTo(to) }),
+  })),
+);
+
 // Add a format here: one line, one lazy module in this folder.
 const CONVERTERS: Converter[] = [
   { from: 'md', to: 'pdf', load: () => import('./mdToPdf') },
@@ -23,6 +36,7 @@ const CONVERTERS: Converter[] = [
   { from: 'txt', to: 'md', load: () => import('./txtToMd') },
   { from: 'html', to: 'md', load: () => import('./htmlToMd') },
   { from: 'docx', to: 'md', load: () => import('./docxToMd') },
+  ...IMAGE_CONVERTERS,
 ];
 
 const LABELS: Record<Format, string> = {
@@ -33,10 +47,12 @@ const LABELS: Record<Format, string> = {
   docx: 'Word',
   xlsx: 'Excel',
   csv: 'CSV',
+  jpg: 'JPEG',
+  webp: 'WebP',
 };
 
 /** Other spellings of a format the registry knows under one name. */
-const ALIASES: Record<Format, Format> = { markdown: 'md', htm: 'html', jpeg: 'jpg' };
+const ALIASES: Record<Format, Format> = { markdown: 'md', htm: 'html', jpeg: 'jpg', jfif: 'jpg' };
 
 export const formatOf = (name: string): Format => {
   const ext = extOf(name);

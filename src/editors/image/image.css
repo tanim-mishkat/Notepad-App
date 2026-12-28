@@ -1,0 +1,112 @@
+/* The image tools. Colours come from the theme tokens only. */
+.range {
+  --fill: 50%;
+  display: block;
+  appearance: none;
+  width: 100%;
+  height: 2.75rem;
+  /* The track is thin; the 44 px is for the thumb, not for space around it. */
+  margin: -0.25rem 0 -0.5rem;
+  background: transparent;
+  cursor: pointer;
+  touch-action: pan-y;
+}
+
+.range:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.range::-webkit-slider-runnable-track {
+  height: 4px;
+  border-radius: 2px;
+  background: linear-gradient(
+    to right,
+    var(--accent) var(--fill),
+    color-mix(in srgb, var(--text-3) 45%, transparent) var(--fill)
+  );
+}
+
+.range::-moz-range-track {
+  height: 4px;
+  border-radius: 2px;
+  background: color-mix(in srgb, var(--text-3) 45%, transparent);
+}
+
+.range::-moz-range-progress {
+  height: 4px;
+  border-radius: 2px;
+  background: var(--accent);
+}
+
+.range::-webkit-slider-thumb {
+  appearance: none;
+  width: 1.25rem;
+  height: 1.25rem;
+  margin-top: -0.5rem;
+  border: 0;
+  border-radius: 50%;
+  background: var(--accent);
+}
+
+.range::-moz-range-thumb {
+  width: 1.25rem;
+  height: 1.25rem;
+  border: 0;
+  border-radius: 50%;
+  background: var(--accent);
+}
+
+/* What the crop leaves out is dimmed by one large shadow, held to the picture. */
+.crop-shade {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.crop-shade > div {
+  position: absolute;
+  box-shadow: 0 0 0 100vmax var(--scrim);
+}
+
+.crop-area {
+  position: absolute;
+  box-sizing: border-box;
+  border: 1.5px solid var(--accent);
+  outline: 1px solid var(--bg);
+  cursor: move;
+  touch-action: none;
+}
+
+/* The frame is already the accent colour: focus is a second line, clear of it. */
+.crop-area:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 3px;
+  box-shadow: 0 0 0 3px var(--bg);
+}
+
+/* A 44 px target around a small visible mark. */
+.crop-handle {
+  position: absolute;
+  display: grid;
+  width: 2.75rem;
+  height: 2.75rem;
+  place-items: center;
+  translate: -50% -50%;
+  touch-action: none;
+}
+
+.crop-handle::before {
+  content: '';
+  width: 0.875rem;
+  height: 0.875rem;
+  border: 1px solid var(--bg);
+  border-radius: 50%;
+  background: var(--accent);
+}
+
+.crop-handle:focus-visible {
+  outline-offset: -0.75rem;
+  border-radius: 50%;
+}

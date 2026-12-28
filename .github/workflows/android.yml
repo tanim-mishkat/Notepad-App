@@ -9,6 +9,20 @@ permissions:
   contents: read
 
 jobs:
+  # What jsdom cannot check, in the runner's own Chrome. A job apart: the APK does not wait on it.
+  browser:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm test:browser
+
   build:
     runs-on: ubuntu-latest
     steps:

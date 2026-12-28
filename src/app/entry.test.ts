@@ -1,0 +1,86 @@
+import { describe, expect, it } from 'vitest';
+
+const sources = import.meta.glob<string>('/src/**/*.{ts,tsx}', {
+  query: '?raw',
+  import: 'default',
+  eager: true,
+});
+
+/** Imports that load with the importing file. `import()` and type imports do not. */
+const STATIC =
+  /^\s*(?:import|export)\s+(?!type\s)[^;'"]*?from\s*['"]([^'"]+)['"]|^\s*import\s*['"]([^'"]+)['"]/gm;
+
+/** The source without its comments, whose quotes and words are not code. */
+const code = (file: string) =>
+  sources[file]!.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|\s)\/\/.*$/gm, '$1');
+
+function resolve(from: string, specifier: string) {
+  if (!specifier.startsWith('.')) return undefined;
+  const path = new URL(specifier, `file://${from}`).pathname;
+  return [path, `${path}.ts`, `${path}.tsx`, `${path}/index.ts`].find((file) => file in sources);
+}
+
+/** Files and packages that load together with `file`. */
+function loadedWith(file: string) {
+  const files: string[] = [];
+  const packages: string[] = [];
+  for (const [, from, bare] of code(file).matchAll(STATIC)) {
+    const specifier = (from ?? bare)!;
+    const target = resolve(file, specifier);
+    if (target) files.push(target);
+    else if (!specifier.startsWith('.')) packages.push(specifier);
+  }
+  return { files, packages };
+}
+
+const IMAGE_TOOLS = '/src/editors/image/';
+const isTest = (file: string) => /\.test\.tsx?$/.test(file);
+
+describe('the image tools', () => {
+  it('are found behind a comment with an apostrophe in an import', () => {
+    sources['/probe.ts'] = [
+      'import {',
+      "  // The picture's own size.",
+      "  a, /* isn't code */",
+      "} from './src/main';",
+      "// import './src/app/App';",
+    ].join('\n');
+    expect(loadedWith('/probe.ts')).toEqual({ files: ['/src/main.tsx'], packages: [] });
+    delete sources['/probe.ts'];
+  });
+
+  it('are not in the first bundle, nor their engine or its encoders', () => {
+    const files = new Set(['/src/main.tsx']);
+    const packages = new Set<string>();
+    for (const file of files) {
+      const loaded = loadedWith(file);
+      loaded.files.forEach((target) => files.add(target));
+      loaded.packages.forEach((name) => packages.add(name));
+    }
+    // The walk is real: it reaches the app, and stops at what is loaded later.
+    expect([...files]).toEqual(
+      expect.arrayContaining(['/src/app/App.tsx', '/src/app/Home.tsx', '/src/db/items.ts']),
+    );
+    expect([...files].filter((file) => file.startsWith('/src/editors/'))).toEqual([]);
+    expect([...files]).not.toContain('/src/convert/imageConvert.ts');
+    expect([...packages].filter((name) => name.startsWith('@jsquash'))).toEqual([]);
+  });
+
+  it('are loaded with no other screen: everything outside reaches them through import()', () => {
+    const outside = Object.keys(sources).filter(
+      (file) =>
+        !file.startsWith(IMAGE_TOOLS) && !isTest(file) && file !== '/src/convert/imageConvert.ts',
+    );
+    const leaks = outside.flatMap((file) =>
+      loadedWith(file)
+        .files.filter((target) => target.startsWith(IMAGE_TOOLS))
+        .map((target) => `${file} -> ${target}`),
+    );
+    expect(leaks).toEqual([]);
+
+    const lazy = (file: string, target: string) => sources[file]!.includes(`import('${target}')`);
+    expect(lazy('/src/app/ItemScreen.tsx', '../editors/image/ImageScreen')).toBe(true);
+    expect(lazy('/src/app/KindScreen.tsx', '../editors/image/BatchSheet')).toBe(true);
+    expect(lazy('/src/files/FilesScreen.tsx', '../editors/image/BatchSheet')).toBe(true);
+  });
+});

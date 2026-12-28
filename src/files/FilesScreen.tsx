@@ -1,7 +1,7 @@
 import { useLiveQuery } from 'dexie-react-hooks';
 import { ArrowUpDown, FolderPlus, ListChecks, Trash2, Upload, X } from 'lucide-react';
-import { useEffect, useState } from 'react';
-import { getItem, getPath, listChildren, type SortKey } from '../db';
+import { lazy, Suspense, useEffect, useState } from 'react';
+import { getItem, getPath, listChildren, type Item, type SortKey } from '../db';
 import ActionList from '../ui/ActionList';
 import { useDismissable } from '../ui/dismiss';
 import EmptyState from '../ui/EmptyState';
@@ -17,10 +17,13 @@ import { create, pickAndImport, trashWithUndo } from './actions';
 import Breadcrumb from './Breadcrumb';
 import FileRow from './FileRow';
 import SelectionBar from './SelectionBar';
-import { openSheet, useItemSheet } from './sheetStore';
+import { openSheet } from './sheetStore';
 import { useFileDrop } from './useFileDrop';
 import { useNewItem } from './useOpen';
 import { SORT_LABELS, useSort } from './useSort';
+
+// The image engine loads with the first batch, not with the file list.
+const BatchSheet = lazy(() => import('../editors/image/BatchSheet'));
 
 export default function FilesScreen({ folderId = null }: { folderId?: string | null }) {
   const [sort, setSort] = useSort();
@@ -28,6 +31,7 @@ export default function FilesScreen({ folderId = null }: { folderId?: string | n
   const newItem = useNewItem();
   const once = useSingleFlight();
   const [selection, setSelection] = useState<Set<string> | null>(null);
+  const [batch, setBatch] = useState<{ open: boolean; items: Item[] }>({ open: false, items: [] });
   const path = useLiveQuery(() => getPath(folderId), [folderId]);
   const folder = useLiveQuery(
     async () => ({ item: folderId ? await getItem(folderId) : undefined }),
@@ -43,7 +47,7 @@ export default function FilesScreen({ folderId = null }: { folderId?: string | n
     if (!selecting) return;
     const onKey = (event: KeyboardEvent) => {
       // With a sheet open, Esc belongs to the sheet.
-      if (event.key === 'Escape' && !useItemSheet.getState().open) setSelection(null);
+      if (event.key === 'Escape' && !document.querySelector('dialog[open]')) setSelection(null);
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
@@ -59,6 +63,7 @@ export default function FilesScreen({ folderId = null }: { folderId?: string | n
   }
 
   const chosen = selection ? (items ?? []).filter((item) => selection.has(item.id)) : [];
+  const images = chosen.filter((item) => item.kind === 'image');
   const toggle = (id: string) =>
     setSelection((current) => {
       const next = new Set(current);
@@ -75,7 +80,15 @@ export default function FilesScreen({ folderId = null }: { folderId?: string | n
   return (
     <div className="pb-24">
       <TopBar
-        title={selecting ? 'Select' : folderId ? <Breadcrumb path={path ?? []} /> : 'Files'}
+        title={
+          selecting ? (
+            `${chosen.length} selected`
+          ) : folderId ? (
+            <Breadcrumb path={path ?? []} />
+          ) : (
+            'Files'
+          )
+        }
         back={folderId && !selecting ? (parent ? `/files/${parent.id}` : '/files') : undefined}
         leading={selecting && <IconButton icon={X} label="Cancel selection" onClick={done} />}
         actions={
@@ -127,6 +140,8 @@ export default function FilesScreen({ folderId = null }: { folderId?: string | n
       {selecting ? (
         <SelectionBar
           count={chosen.length}
+          images={images.length}
+          onConvert={() => setBatch({ open: true, items: images })}
           onMove={() => openSheet('move', chosen, { onDone: done })}
           onDelete={() => {
             void trashWithUndo(chosen.map((item) => item.id));
@@ -135,6 +150,17 @@ export default function FilesScreen({ folderId = null }: { folderId?: string | n
         />
       ) : (
         <Fab label="New note" onClick={() => newItem({ kind: 'note', parentId: folderId })} />
+      )}
+
+      {batch.items.length > 0 && (
+        <Suspense fallback={null}>
+          <BatchSheet
+            open={batch.open}
+            items={batch.items}
+            onClose={() => setBatch((state) => ({ ...state, open: false }))}
+            onDone={done}
+          />
+        </Suspense>
       )}
 
       <Sheet open={sortMenu.open} anchor={sortMenu.anchor} onClose={sortMenu.hide} label="Sort">
