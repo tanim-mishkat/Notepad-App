@@ -1,7 +1,9 @@
+import { navigate } from 'wouter/use-browser-location';
+import { convert, formatOf, type Format } from '../convert/registry';
 import {
+  baseName,
   createItem,
   duplicateItem,
-  extOf,
   getBlob,
   getItem,
   importFiles,
@@ -74,28 +76,45 @@ export async function duplicate(id: string) {
   }
 }
 
-export async function exportItem(id: string, mode: 'share' | 'save') {
-  try {
-    // Saves an open editor first, so the export has the text on screen.
-    const unsaved = await flushOpenEditor(id);
-    const item = await getItem(id);
-    if (!item) return toast('That item is gone. Go back and pick another.');
+/** The item and its bytes, with an open editor saved first. Toasts why when there are none. */
+async function readItem(id: string): Promise<{ item: Item; blob: Blob } | undefined> {
+  const unsaved = await flushOpenEditor(id);
+  const item = await getItem(id);
+  if (!item) return void toast('That item is gone. Go back and pick another.');
 
-    const isNote = item.kind === 'note';
-    let blob = isNote
+  let blob =
+    item.kind === 'note'
       ? new Blob([unsaved ?? item.content ?? ''], { type: 'text/markdown' })
       : await getBlob(id);
-    if (!blob && item.size > 0 && isSyncConfigured) {
-      try {
-        blob = await fetchBlob(id);
-      } catch (error) {
-        return toast(fetchProblem(error));
-      }
+  if (!blob && item.size > 0 && isSyncConfigured) {
+    try {
+      blob = await fetchBlob(id);
+    } catch (error) {
+      return void toast(fetchProblem(error));
     }
-    if (!blob) return toast('This file is empty. Import it again.');
+  }
+  if (!blob) return void toast('This file is empty. Import it again.');
+  return { item, blob };
+}
 
-    const isText = ['md', 'markdown', 'txt'].includes(extOf(item.name));
-    const name = isNote && !isText ? `${item.name}.md` : item.name;
+/** A note's file name says what it holds. */
+function fileName({ kind, name }: Item): string {
+  if (kind !== 'note') return name;
+  const format = formatOf(name);
+  if (format === 'md') return name;
+  return `${format === 'txt' ? baseName(name) : name}.md`;
+}
+
+const asFile = ({ item, blob }: { item: Item; blob: Blob }) =>
+  new File([blob], fileName(item), { type: blob.type });
+
+export async function exportItem(id: string, mode: 'share' | 'save') {
+  try {
+    const source = await readItem(id);
+    if (!source) return;
+    const { item, blob } = source;
+    // A text note keeps its own extension when shared as it is.
+    const name = item.kind === 'note' && formatOf(item.name) === 'txt' ? item.name : fileName(item);
     // False means the user cancelled, which needs no message.
     const done = await (mode === 'share' ? shareFile(blob, name) : saveFile(blob, name));
     if (done) toast(done === 'shared' ? 'Shared' : 'Saved');
@@ -104,5 +123,35 @@ export async function exportItem(id: string, mode: 'share' | 'save') {
       error,
       mode === 'share' ? 'Could not share. Use Save copy instead.' : 'Could not save. Try again.',
     );
+  }
+}
+
+/** A converter message meant for the reader. */
+const UNDRAWABLE = 'This note uses a script PDF export cannot draw yet';
+
+export async function exportAs(id: string, to: Format) {
+  try {
+    const source = await readItem(id);
+    if (!source) return;
+    const output = await convert(asFile(source), to);
+    if (await saveFile(output, output.name)) toast('Saved');
+  } catch (error) {
+    const shown = error instanceof Error && error.message === UNDRAWABLE;
+    toast(shown ? UNDRAWABLE : 'Could not export this file.');
+  }
+}
+
+/** Adds a note beside the item and opens it. The item itself is not changed. */
+export async function saveAsNote(id: string) {
+  try {
+    const source = await readItem(id);
+    if (!source) return;
+    const { item } = source;
+    const content = await (await convert(asFile(source), 'md')).text();
+    const name = baseName(item.name);
+    const note = await createItem({ kind: 'note', name, parentId: item.parentId, content });
+    navigate(itemHref(note), { state: { inApp: true } });
+  } catch (error) {
+    toastError(error, 'Could not save this as a note.');
   }
 }

@@ -1,6 +1,8 @@
 import {
   Copy,
   Download,
+  FileOutput,
+  FilePlus2,
   FolderInput,
   Pencil,
   Pin,
@@ -9,10 +11,11 @@ import {
   Share2,
   Trash2,
 } from 'lucide-react';
+import { formatLabel, formatOf, targetsFor } from '../convert/registry';
 import { restoreItems, updateItem, type Item } from '../db';
 import type { Action } from '../ui/ActionList';
 import { goBack } from '../ui/navigation';
-import { duplicate, exportItem, trashWithUndo } from './actions';
+import { duplicate, exportAs, exportItem, saveAsNote, trashWithUndo } from './actions';
 import { toastError } from './errors';
 import { closeSheet, openSheet, useItemSheet } from './sheetStore';
 
@@ -22,6 +25,53 @@ const closing = (run: () => unknown) => () => {
   closeSheet();
   run();
 };
+
+/** Keeps the sheet up while `task` runs, so its row can show progress. */
+async function working(task: () => Promise<unknown>) {
+  const { open, seq } = useItemSheet.getState();
+  if (!open) return;
+  await task();
+  // Unless it was dismissed meanwhile and something else is showing.
+  if (useItemSheet.getState().seq === seq) closeSheet();
+}
+
+/** Formats this item can be turned into. A note's text is Markdown. */
+function targets(item: Item) {
+  if (item.kind === 'folder' || (item.kind !== 'note' && item.size === 0)) return [];
+  return targetsFor(item.kind === 'note' ? 'md' : formatOf(item.name));
+}
+
+export const exportActions = (item: Item): Action[] =>
+  targets(item).map((to) => ({
+    label: formatLabel(to),
+    icon: FileOutput,
+    onClick: () => working(() => exportAs(item.id, to)),
+  }));
+
+/** Both menu rows that depend on what the item can become. */
+function conversionActions(item: Item): Action[] {
+  const formats = targets(item);
+  const actions: Action[] = [];
+  if (formats.length) {
+    actions.push({
+      label: 'Export',
+      icon: FileOutput,
+      // A copy of the anchor places the menu again for its new height.
+      onClick: () => {
+        const { anchor } = useItemSheet.getState();
+        openSheet('export', [item], { anchor: anchor && { ...anchor } });
+      },
+    });
+  }
+  if (item.kind !== 'note' && formats.includes('md')) {
+    actions.push({
+      label: 'Save as note',
+      icon: FilePlus2,
+      onClick: () => working(() => saveAsNote(item.id)),
+    });
+  }
+  return actions;
+}
 
 function trashedActions(item: Item): Action[] {
   return [
@@ -39,7 +89,7 @@ function trashedActions(item: Item): Action[] {
 export function itemActions(item: Item): Action[] {
   if (item.trashedAt !== null) return trashedActions(item);
 
-  // Notes always export; an empty file has nothing in it. Folders cannot be exported.
+  // Notes can always be shared; an empty file has nothing in it. Folders cannot.
   const empty = item.kind !== 'note' && item.size === 0;
   const exports: Action[] = [
     {
@@ -70,6 +120,7 @@ export function itemActions(item: Item): Action[] {
       ),
     },
     ...(item.kind === 'folder' ? [] : exports),
+    ...conversionActions(item),
     {
       label: 'Delete',
       icon: Trash2,
