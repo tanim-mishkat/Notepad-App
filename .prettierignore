@@ -1,0 +1,6 @@
+dist
+dev-dist
+coverage
+android
+ios
+pnpm-lock.yaml
