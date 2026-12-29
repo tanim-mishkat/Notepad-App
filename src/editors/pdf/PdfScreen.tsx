@@ -51,6 +51,7 @@ import TextField from '../../ui/TextField';
 import { toast } from '../../ui/toast';
 import { TopBarSlot } from '../../ui/topBarSlot';
 import { useSingleFlight } from '../../ui/useSingleFlight';
+import { useWide } from '../../ui/useWide';
 import { discardWithUndo, dropDraft, wantedDraft } from '../drafts';
 import NumberField from '../image/NumberField';
 import { blobId } from '../read';
@@ -73,7 +74,7 @@ import { savePdfBeside } from './save';
 import SearchBar from './SearchBar';
 import SplitSheet from './SplitSheet';
 import ToImagesSheet from './ToImagesSheet';
-import { editedName, mergedName, refusal, VIEW_ONLY } from './tools';
+import { DISCARDED, editedName, mergedName, refusal, VIEW_ONLY } from './tools';
 import { useFind } from './useFind';
 import Viewer, { type ViewerHandle } from './Viewer';
 
@@ -83,8 +84,9 @@ const BAR = 'order-last shrink-0 md:order-none md:border-b md:border-line';
 const BAR_INNER = `${COLUMN} md:flex md:min-h-14 md:items-center md:gap-2 md:px-2`;
 const ROW = 'border-t border-line pb-[env(safe-area-inset-bottom)] md:contents';
 const STEPS: Record<string, number> = { ArrowRight: 1, ArrowLeft: -1 };
-/** What is said of an arrangement that is not saved yet, here and in the file's menu. */
+/** What is said of an arrangement that is not saved yet: here, and in the file's menu. */
 const UNSAVED = 'Unsaved page changes';
+const SAVE_FIRST = 'Save page changes to share or export.';
 
 /** An arrangement left unsaved, with the files its added pages come from. */
 interface Draft {
@@ -188,10 +190,6 @@ function Workspace({ item, blob, doc }: WorkspaceProps) {
   const count = pages.length;
   // Known of some files at once; of a damaged one only when a write is turned down.
   const [readOnly, setReadOnly] = useState<string | undefined>(doc.info.readOnly);
-  const refused = (error: unknown) => {
-    const why = refusal(error);
-    if (why) setReadOnly(why);
-  };
   const [draft] = useState(() =>
     wantedDraft<Draft>(item.id, blob, ({ state }) => state.first.length === count),
   );
@@ -219,6 +217,7 @@ function Workspace({ item, blob, doc }: WorkspaceProps) {
   const [problem, setProblem] = useState('');
   const [jump, setJump] = useState('');
   const slot = useContext(TopBarSlot);
+  const wide = useWide();
   const viewer = useRef<ViewerHandle>(null);
   const arranging = mode === 'pages';
 
@@ -247,12 +246,13 @@ function Workspace({ item, blob, doc }: WorkspaceProps) {
     blob,
     state,
     added,
+    mode,
     here: false,
     saving: false,
     delivered: undefined as Slot[] | undefined,
   });
   useEffect(() => {
-    Object.assign(latest.current, { item, blob, state, added });
+    Object.assign(latest.current, { item, blob, state, added, mode });
   });
   // The other files' documents, opened when a page of theirs is first drawn.
   const opened = useRef(new Map<Blob, Promise<PdfDocument>>());
@@ -288,10 +288,11 @@ function Workspace({ item, blob, doc }: WorkspaceProps) {
 
   // The stored file is not the arrangement until it is saved: while it is not, nothing
   // but Save may hand the file on or make another of it.
+  const pending = !untouched && !readOnly;
   useEffect(() => {
-    setPending(item.id, untouched ? undefined : UNSAVED);
+    setPending(item.id, pending ? SAVE_FIRST : undefined);
     return () => setPending(item.id, undefined);
-  }, [item.id, untouched]);
+  }, [item.id, pending]);
 
   /** Edits that are left behind are kept for the session, and said to be. */
   const discard = () => {
@@ -318,8 +319,41 @@ function Workspace({ item, blob, doc }: WorkspaceProps) {
     };
   }, []);
 
+  // Where focus goes when the bar it was in is replaced: to the tool that led there.
+  const root = useRef<HTMLDivElement>(null);
+  const focusNext = useRef<string>(undefined);
+
+  /**
+   * A write the file itself turns down is turned down whatever is asked next: the file is
+   * for viewing only. What was arranged of it can never be saved, so it is let go, with no
+   * Undo that could not help. Says whether the file was the one refused.
+   */
+  async function refused(error: unknown): Promise<boolean> {
+    if (!refusal(error)) return false;
+    // With pages of other files, the one turned down may be one of those: this one is asked.
+    const why = latest.current.added.length
+      ? await assemble([blob], [{ source: 0, page: 0 }]).then(() => undefined, refusal)
+      : refusal(error);
+    if (!why) return false;
+    const { here, state, mode } = latest.current;
+    const changed = !isUntouched(state);
+    if (changed) toast(DISCARDED[why]!);
+    else if (here && mode === 'pages') toast(VIEW_ONLY[why]!);
+    // At once, for whoever asks before the screen is drawn again.
+    latest.current.state = initialPages(count);
+    if (!here) return true;
+    setReadOnly(why);
+    dispatch({ type: 'reset' });
+    setProblem('');
+    setMode('view');
+    // A sheet of the pages goes with them; one of the file says for itself what went wrong.
+    setSheet((now) => (now.name === 'split' ? { seen: now.seen } : now));
+    if (changed || mode === 'pages') focusNext.current = 'Find';
+    return true;
+  }
+
   async function save() {
-    if (saving || latest.current.saving || untouched || !state.pages.length) return;
+    if (saving || latest.current.saving || untouched || readOnly || !state.pages.length) return;
     latest.current.saving = true;
     setSaving(true);
     setProblem('');
@@ -338,19 +372,16 @@ function Workspace({ item, blob, doc }: WorkspaceProps) {
       // The result takes the place of the screen it was made on; Back still leads out of it.
       navigate(itemHref(created), { replace: true, state: history.state });
     } catch (error) {
+      if (await refused(error)) return;
       // Left meanwhile: the edits were not saved after all, and are not lost without a word.
       if (!latest.current.here) return discard();
       setProblem(errorMessage(error, 'Could not save. Try again.'));
-      refused(error);
     } finally {
       latest.current.saving = false;
       if (latest.current.here) setSaving(false);
     }
   }
 
-  // Where focus goes when the bar it was in is replaced: to the tool that led there.
-  const root = useRef<HTMLDivElement>(null);
-  const focusNext = useRef<string>(undefined);
   useEffect(() => {
     const tool = focusNext.current;
     if (!tool) return;
@@ -501,6 +532,30 @@ function Workspace({ item, blob, doc }: WorkspaceProps) {
   };
 
   const all = chosen.length === order.length;
+  // A row of its own on a phone; from `md` between the tools and Save, and there in the
+  // page too, so that Tab goes the way the eye does.
+  const counted = (
+    <div className="flex min-h-10 items-center gap-2 pr-2 pl-4 md:ml-auto md:px-0">
+      {problem ? (
+        <ErrorText className="flex-1">{problem}</ErrorText>
+      ) : (
+        <p className="flex-1 truncate text-sm text-text-2 tabular-nums">
+          {none
+            ? `${order.length} ${order.length === 1 ? 'page' : 'pages'}`
+            : `${chosen.length} of ${order.length} selected`}
+        </p>
+      )}
+      {order.length > 0 && (
+        <Button
+          variant="ghost"
+          className="min-h-10 px-3 text-text"
+          onClick={() => act({ type: all ? 'clear' : 'selectAll' })}
+        >
+          {all ? 'Clear' : 'Select all'}
+        </Button>
+      )}
+    </div>
+  );
   const ReadOnlyIcon = readOnly === 'protected' ? Lock : FileWarning;
   return (
     <div ref={root} className="flex min-h-0 flex-1 flex-col">
@@ -547,31 +602,13 @@ function Workspace({ item, blob, doc }: WorkspaceProps) {
         <div className={BAR_INNER}>
           {arranging ? (
             <>
-              <div className="flex min-h-10 items-center gap-2 pr-2 pl-4 md:order-2 md:ml-auto md:px-0">
-                {problem ? (
-                  <ErrorText className="flex-1">{problem}</ErrorText>
-                ) : (
-                  <p className="flex-1 truncate text-sm text-text-2 tabular-nums">
-                    {none
-                      ? `${order.length} ${order.length === 1 ? 'page' : 'pages'}`
-                      : `${chosen.length} of ${order.length} selected`}
-                  </p>
-                )}
-                {order.length > 0 && (
-                  <Button
-                    variant="ghost"
-                    className="min-h-10 px-3 text-text"
-                    onClick={() => act({ type: all ? 'clear' : 'selectAll' })}
-                  >
-                    {all ? 'Clear' : 'Select all'}
-                  </Button>
-                )}
-              </div>
+              {!wide && counted}
               <div className={`${ROW} flex h-14 items-center gap-2 px-2`}>
                 <Toolbar label="Page tools" tools={pageTools} />
+                {wide && counted}
                 <Button
-                  className="ml-auto px-4 md:order-3 md:ml-0 md:px-5"
-                  disabled={untouched || !order.length}
+                  className="ml-auto px-4 md:ml-0 md:px-5"
+                  disabled={untouched || !!readOnly || !order.length}
                   loading={saving}
                   onClick={save}
                 >
@@ -700,7 +737,7 @@ function Workspace({ item, blob, doc }: WorkspaceProps) {
           onClose={hide}
           item={item}
           blob={blob}
-          onRefused={refused}
+          onRefused={(error) => void refused(error)}
         />
       )}
       {sheet.seen.resize && (
@@ -710,7 +747,7 @@ function Workspace({ item, blob, doc }: WorkspaceProps) {
           item={item}
           blob={blob}
           pages={pages}
-          onRefused={refused}
+          onRefused={(error) => void refused(error)}
         />
       )}
       {sheet.seen.images && (
@@ -732,7 +769,7 @@ function Workspace({ item, blob, doc }: WorkspaceProps) {
           pages={state.pages}
           selected={positions}
           blobOf={blobOf}
-          onRefused={refused}
+          onRefused={(error) => void refused(error)}
         />
       )}
       {sheet.seen.add && (

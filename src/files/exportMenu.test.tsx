@@ -161,23 +161,23 @@ describe('a file with changes not yet saved on its screen', () => {
 
   it('is not handed on as it is stored, and says why', async () => {
     const { doc } = await word();
-    setPending(doc.id, 'Unsaved page changes');
+    setPending(doc.id, 'Save page changes to share or export.');
     menu(doc);
     for (const name of HANDS_ON) expect([name, row(name)]).toEqual([name, null]);
     for (const name of ['Rename', 'Move', 'Pin', 'Delete']) expect(row(name)).not.toBeNull();
-    expect(screen.getByText('Unsaved page changes. Save them to share or export.')).toBeTruthy();
+    expect(screen.getByText('Save page changes to share or export.')).toBeTruthy();
     // Nor by the formats it could be exported as.
     expect(exportActions(doc, true)).toEqual([]);
     expect(exportActions(doc).map(({ label }) => label)).toEqual(['Markdown']);
 
     act(() => setPending(doc.id, undefined));
     for (const name of HANDS_ON) expect(row(name)).not.toBeNull();
-    expect(screen.queryByText(/Unsaved page changes/)).toBeNull();
+    expect(screen.queryByText(/Save page changes/)).toBeNull();
   });
 
   it('leaves every other file as it was', async () => {
     const { doc } = await word();
-    setPending('another', 'Unsaved page changes');
+    setPending('another', 'Save page changes to share or export.');
     menu(doc);
     for (const name of HANDS_ON) expect(row(name)).not.toBeNull();
     setPending('another', undefined);

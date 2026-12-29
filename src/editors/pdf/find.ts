@@ -34,6 +34,13 @@ export function fold(text: string): string {
     .replace(/\s+/g, ' ');
 }
 
+/**
+ * Stands in a page's text where a line's end broke a word at a hyphen, which may be the
+ * line's ("exam-", "ple") or the word's own ("well-", "known"): read as nothing, or as the
+ * hyphen. Folding leaves none of it anywhere else.
+ */
+const BREAK = '\u00ad';
+
 /** A word broken at a line's end: a letter and a hyphen, then a small letter on the next. */
 const brokenWord = (before: string, after: string) =>
   /\p{L}[-\u2010]$/u.test(before) && /^\p{Ll}/u.test(after);
@@ -59,11 +66,9 @@ export function indexPage(items: TextItem[]): PageIndex {
     const before = items[index - 1];
     const gap = before && separator(before, item);
     if (gap === '\n' && brokenWord(before!.text, item.text)) {
-      // The hyphen is the line's, not the word's: "exam-" and "ple" are found as "example".
-      text = text.slice(0, -1);
-      run.pop();
-      from.pop();
-      to.pop();
+      // The halves are one word, and the hyphen is no part of what is marked.
+      text = text.slice(0, -1) + BREAK;
+      run[run.length - 1] = -1;
     } else if (gap) push(' ', -1, 0, 0);
     let at = 0;
     for (const char of item.text) {
@@ -84,14 +89,30 @@ export interface Hit {
   end: number;
 }
 
+/** Where `query` stands in `text`, none overlapping another. */
+function places(text: string, query: string): number[] {
+  const found: number[] = [];
+  for (let at = text.indexOf(query); at >= 0; at = text.indexOf(query, at + query.length)) {
+    found.push(at);
+  }
+  return found;
+}
+
 /** Every place the folded `query` stands in the page, none overlapping another. */
 export function findIn({ text }: Pick<PageIndex, 'text'>, query: string): Hit[] {
-  const hits: Hit[] = [];
-  if (!query) return hits;
-  for (let at = text.indexOf(query); at >= 0; at = text.indexOf(query, at + query.length)) {
-    hits.push({ start: at, end: at + query.length });
-  }
-  return hits;
+  if (!query) return [];
+  const whole = (start: number) => ({ start, end: start + query.length });
+  if (!text.includes(BREAK)) return places(text, query).map(whole);
+  // Words broken at a line's end are read both ways: without their hyphen, and with it.
+  const kept: number[] = [];
+  for (let at = 0; at < text.length; at++) if (text[at] !== BREAK) kept.push(at);
+  const joined = places(text.replaceAll(BREAK, ''), query).map((at) => ({
+    start: kept[at]!,
+    end: kept[at + query.length - 1]! + 1,
+  }));
+  const hyphened = query.includes('-') ? places(text.replaceAll(BREAK, '-'), query).map(whole) : [];
+  const hits = [...joined, ...hyphened].sort((a, b) => a.start - b.start);
+  return hits.filter((hit, i) => !i || hit.start >= hits[i - 1]!.end);
 }
 
 /** The stretches of runs a hit covers, in order. */

@@ -2,7 +2,7 @@
 // the file as it was, so nothing may hand that out as if it were the file as it is shown.
 import { create } from 'zustand';
 
-/** By item id: what is unsaved, in a few words. */
+/** By item id: what its menu says of what it holds back, as one sentence. */
 const usePendingStore = create<Record<string, string>>(() => ({}));
 
 export function setPending(id: string, what: string | undefined) {
@@ -15,6 +15,6 @@ export function setPending(id: string, what: string | undefined) {
   }, true);
 }
 
-/** What is unsaved of this item, if anything. */
+/** Why this item is not handed on for now, if it is not. */
 export const usePending = (id: string | undefined): string | undefined =>
   usePendingStore((all) => (id ? all[id] : undefined));

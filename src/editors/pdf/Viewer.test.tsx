@@ -1,6 +1,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { createRef } from 'react';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { useToast } from '../../ui/toast';
 import type { PdfDocument, PdfLink, TextItem } from './engine';
 import type { Found, Hit } from './find';
 import { layoutPages } from './layout';
@@ -60,7 +61,10 @@ beforeAll(() => {
   Object.defineProperty(HTMLElement.prototype, 'clientHeight', { get: () => VIEW.height });
 });
 
-beforeEach(() => vi.clearAllMocks());
+beforeEach(() => {
+  vi.clearAllMocks();
+  useToast.setState({ current: null });
+});
 afterEach(cleanup);
 
 interface Looking {
@@ -178,7 +182,8 @@ describe('the match looked at', () => {
     await scrolled();
     await waitFor(() => expect(currentMark()).toBeTruthy());
     const at = layout.tops[20]! + parseFloat(currentMark()!.style.top) - VIEW.height / 3;
-    expect(scroller.scrollTop).toBeCloseTo(at, 1);
+    // The mark is drawn before it has said where it is.
+    await waitFor(() => expect(scroller.scrollTop).toBeCloseTo(at, 1));
 
     // Reading on while the search still runs: each of its results is a new list.
     const away = layout.tops[20]! - 80;
@@ -223,7 +228,7 @@ describe('the match looked at', () => {
 describe('select all, and copy', () => {
   it('takes the text of the pages, as it reads, and nothing of the screen around them', async () => {
     const texts = { 0: [run('First line', 50, 100), run('Second line', 50, 120)] };
-    const { scroller } = show(fakeDoc(3, texts));
+    const { scroller } = show(fakeDoc(2, texts));
     await screen.findByText('Second line');
 
     const taken = fireEvent.keyDown(scroller, { key: 'a', ctrlKey: true });
@@ -236,5 +241,22 @@ describe('select all, and copy', () => {
     const setData = vi.fn();
     fireEvent.copy(scroller, { clipboardData: { setData } });
     expect(setData).toHaveBeenCalledWith('text/plain', 'First line\nSecond line');
+    // Every page there is was drawn, and taken.
+    expect(useToast.getState().current).toBeNull();
+  });
+
+  it('says that only the pages drawn were taken, when there are more', async () => {
+    const { scroller } = show(fakeDoc(40, { 0: [run('First line', 50, 100)] }));
+    const line = await screen.findByText('First line');
+    const copy = () => fireEvent.copy(scroller, { clipboardData: { setData: vi.fn() } });
+
+    // A stretch picked by hand is all that was wanted of it.
+    document.getSelection()!.selectAllChildren(line);
+    copy();
+    expect(useToast.getState().current).toBeNull();
+
+    fireEvent.keyDown(scroller, { key: 'a', ctrlKey: true });
+    copy();
+    expect(useToast.getState().current?.message).toBe('Copied visible pages');
   });
 });

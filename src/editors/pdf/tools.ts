@@ -119,6 +119,13 @@ export const VIEW_ONLY: Record<string, string> = {
   'too-large': 'Too large to change. View only.',
 };
 
+/** The same, of a file whose page changes went with the write that was turned down. */
+export const DISCARDED: Record<string, string> = {
+  protected: 'Protected. Changes discarded.',
+  damaged: 'Damaged. Changes discarded.',
+  'too-large': 'Too large to change. Changes discarded.',
+};
+
 /** A refused write that is true of the file, whatever is asked of it next. */
 export function refusal(error: unknown): string | undefined {
   const code = (error as { code?: string } | null)?.code;

@@ -364,25 +364,107 @@ describe('arranging pages', () => {
   });
 
   it.each([
-    ['protected', 'Protected. View only.'],
-    ['damaged', 'Damaged. View only.'],
-  ] as const)('turns to view only once a write says the file is %s', async (code, notice) => {
-    const refused = new PdfError(code);
-    engine.assemble.mockRejectedValue(refused);
-    const { folder } = await show(fakeDoc(2));
+    ['protected', 'Protected'],
+    ['damaged', 'Damaged'],
+  ] as const)(
+    'lets the changes go and turns to view only once a save says the file is %s',
+    async (code, word) => {
+      engine.assemble.mockRejectedValue(new PdfError(code));
+      const { folder, item, view } = await show(fakeDoc(2));
+      render(<ItemSheet />);
+      await arrange();
+      fireEvent.click(tile(1));
+      press('Rotate');
+      expect(menu(item).rows).not.toContain('Share');
+
+      press('Save');
+      // Said once, with why, and with no Undo for what could never be saved.
+      await waitFor(() => expect(said()?.message).toBe(`${word}. Changes discarded.`));
+      expect(said()!.action).toBeFalsy();
+      expect(await names(folder)).toEqual(['Report.pdf']);
+
+      // Back to reading the file as it is stored: nothing writes, and nothing is pending.
+      expect(screen.queryByRole('toolbar', { name: 'Page tools' })).toBeNull();
+      expect(tools()).toEqual(['Find']);
+      expect(screen.getByText(`${word}. View only.`)).toBeTruthy();
+      for (const name of ['Save', 'Pages', 'Undo', 'Reset']) {
+        expect([name, screen.queryByRole('button', { name })]).toEqual([name, null]);
+      }
+      expect(screen.queryByText('Unsaved page changes')).toBeNull();
+      expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Find' }));
+      const { rows, text } = menu(item);
+      expect(rows).toEqual(expect.arrayContaining(HANDS_ON));
+      expect(text).not.toContain('Save page changes');
+
+      // Nor is anything more said of them on the way out.
+      view.unmount();
+      await settle();
+      expect(said()!.message).toBe(`${word}. Changes discarded.`);
+    },
+  );
+
+  it('keeps the changes, and Save, after a failure that may pass', async () => {
+    engine.assemble.mockRejectedValue(new Error('disk'));
+    const { item } = await show(fakeDoc(2));
+    render(<ItemSheet />);
     await arrange();
     fireEvent.click(tile(1));
     press('Rotate');
 
     press('Save');
-    // In the engine's own words, as one sentence.
-    await screen.findByText(`${refused.message}.`);
-    expect(await names(folder)).toEqual(['Report.pdf']);
+    await screen.findByText('Could not save. Try again.');
+    expect(said()?.message ?? '').not.toContain('Changes discarded');
+    expect(screen.getByRole('button', { name: 'Save' })).toHaveProperty('disabled', false);
+    expect(tools('Page tools')).toContain('Rotate');
+    expect(menu(item).rows).not.toContain('Share');
+  });
 
-    // Back to reading: nothing that writes is offered any more.
-    press('Pages');
+  it('does not take another file\u2019s damage for its own', async () => {
+    const { folder } = await show(fakeDoc(2));
+    await createItem({
+      kind: 'pdf',
+      name: 'Other.pdf',
+      parentId: folder.id,
+      blob: new Blob(['another file']),
+    });
+    engine.info.mockResolvedValue(fakeDoc(1).info);
+    await arrange();
+    press('Add pages');
+    fireEvent.click(await screen.findByRole('button', { name: /Other\.pdf/, hidden: true }));
+    await screen.findByText('1 of 3 selected');
+
+    // The two together are turned down; this one alone is written.
+    const damaged = new PdfError('damaged');
+    engine.assemble.mockImplementation(async (blobs: Blob[]) => {
+      if (blobs.length > 1) throw damaged;
+      return new Blob(['its own']);
+    });
+    press('Save');
+    await screen.findByText(`${damaged.message}.`);
+    expect(said()?.message ?? '').not.toContain('Changes discarded');
+    expect(screen.getByRole('button', { name: 'Save' })).toHaveProperty('disabled', false);
+    expect(tools('Page tools')).toContain('Rotate');
+
+    // Turned down alone as well, it is this file after all.
+    engine.assemble.mockRejectedValue(damaged);
+    press('Save');
+    await waitFor(() => expect(said()?.message).toBe('Damaged. Changes discarded.'));
     expect(tools()).toEqual(['Find']);
-    expect(screen.getByText(notice)).toBeTruthy();
+  });
+
+  it('leaves arranging when a split says the file cannot be written', async () => {
+    engine.assemble.mockRejectedValue(new PdfError('damaged'));
+    await show(fakeDoc(2));
+    await arrange();
+    press('Split');
+    const sheet = document.querySelector<HTMLDialogElement>('dialog[aria-label="Split"]')!;
+    fireEvent.click(within(sheet).getByRole('button', { name: 'Split', hidden: true }));
+
+    // Nothing was changed, so nothing is said to be discarded.
+    await waitFor(() => expect(said()?.message).toBe('Damaged. View only.'));
+    expect(sheet.open).toBe(false);
+    expect(screen.queryByRole('toolbar', { name: 'Page tools' })).toBeNull();
+    expect(tools()).toEqual(['Find']);
   });
 
   it('leaves the tools alone after a failure that is not about the file', async () => {
@@ -455,6 +537,42 @@ describe('arranging pages', () => {
       'false',
     ]);
     expect(earlier().getAttribute('aria-disabled')).toBe('true');
+  });
+
+  it('has the tools, the count and Save in the page as they are on the screen', async () => {
+    const order = () => {
+      const [bar, all, save] = [
+        screen.getByRole('toolbar', { name: 'Page tools' }),
+        screen.getByRole('button', { name: 'Select all' }),
+        screen.getByRole('button', { name: 'Save' }),
+      ];
+      const precedes = (a: Element, b: Element) =>
+        !!(a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING);
+      return [precedes(bar, all), precedes(all, save), precedes(bar, save)];
+    };
+    const width = vi.spyOn(window, 'matchMedia');
+    const as = (matches: boolean) =>
+      width.mockReturnValue({
+        matches,
+        addEventListener() {},
+        removeEventListener() {},
+      } as unknown as MediaQueryList);
+    try {
+      // A phone has the count in a row above the tools.
+      as(false);
+      const { view } = await show(fakeDoc(3));
+      await arrange();
+      expect(order()).toEqual([false, true, true]);
+      view.unmount();
+
+      // From `md` it stands between the tools and Save.
+      as(true);
+      await show(fakeDoc(3));
+      await arrange();
+      expect(order()).toEqual([true, true, true]);
+    } finally {
+      width.mockRestore();
+    }
   });
 
   it('closes what is nearest first: the selection, then the arranging', async () => {
@@ -549,14 +667,14 @@ describe('unsaved page changes', () => {
     await arrange();
     const whole = menu(item);
     expect(whole.rows).toEqual(expect.arrayContaining(HANDS_ON));
-    expect(whole.text).not.toContain('Unsaved');
+    expect(whole.text).not.toContain('Save page changes');
 
     fireEvent.click(tile(1));
     press('Delete');
     for (const mode of ['pages', 'view']) {
       const { rows, text } = menu(item);
       expect([mode, rows]).toEqual([mode, ['Rename', 'Move', 'Pin', 'Delete']]);
-      expect(text).toContain('Unsaved page changes. Save them to share or export.');
+      expect(text).toContain('Save page changes to share or export.');
       press('Pages');
     }
   });
@@ -651,6 +769,19 @@ describe('leaving', () => {
     expect(await names(folder)).toEqual(['Report (edited).pdf', 'Report.pdf']);
     // Whoever left stays where they went.
     expect(location.pathname).toBe('/');
+  });
+
+  it('says why, with no Undo, when the save it was left during is refused for good', async () => {
+    const written = deferred<Blob>();
+    engine.assemble.mockReturnValue(written.promise);
+    const { view } = await turned();
+    press('Save');
+    view.unmount();
+    written.reject(new PdfError('damaged'));
+    await waitFor(() => expect(said()?.message).toBe('Damaged. Changes discarded.'));
+    await settle();
+    expect(said()).toMatchObject({ message: 'Damaged. Changes discarded.' });
+    expect(said()!.action).toBeFalsy();
   });
 
   it('says the changes were discarded when that save fails', async () => {

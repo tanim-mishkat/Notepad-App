@@ -82,9 +82,7 @@ function Content() {
       </div>
       {view === 'export' && <h3 className="px-3 py-2 text-sm font-semibold text-text-2">Export</h3>}
       {/* Why there is no sharing or exporting just now. */}
-      {pending && isMenu(view) && (
-        <p className="px-3 py-2 text-sm text-text-2">{pending}. Save them to share or export.</p>
-      )}
+      {pending && isMenu(view) && <p className="px-3 py-2 text-sm text-text-2">{pending}</p>}
       {view === 'rename' ? (
         <RenameForm item={item} onDone={closeSheet} />
       ) : view === 'export' ? (

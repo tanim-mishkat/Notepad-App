@@ -9,6 +9,7 @@ import {
   type Ref,
 } from 'react';
 import { openExternal } from '../../platform/open';
+import { toast } from '../../ui/toast';
 import type { PdfDocument } from './engine';
 import type { Found, Hit } from './find';
 import {
@@ -394,10 +395,17 @@ export default function Viewer({
       onScroll={onScroll}
       onCopy={(event) => {
         // Runs lie over the page in no order a browser would copy them in.
-        const text = selectedText(event.currentTarget, document.getSelection());
+        const selection = document.getSelection();
+        const text = selectedText(event.currentTarget, selection);
         if (!text) return;
         event.clipboardData.setData('text/plain', text);
         event.preventDefault();
+        // Select all takes the pages that are drawn, which a long file is not all of.
+        const range = selection!.getRangeAt(0);
+        const all = [range.startContainer, range.endContainer].every(
+          (node) => node === event.currentTarget,
+        );
+        if (all && last - first + 1 < pages.length) toast('Copied visible pages');
       }}
     >
       <div className="relative" style={{ width: inner, height: layout.total }}>

@@ -49,14 +49,22 @@
   position: absolute;
   transform-origin: 0 0;
   background: color-mix(in srgb, var(--accent) 10%, transparent);
-  box-shadow: inset 0 -2px 0 var(--accent);
   mix-blend-mode: multiply;
+}
+
+/* Its box ends at the baseline: the line is drawn under it, clear of the letters' tails,
+   and turns with the box. */
+.pdf-hit:not([data-current])::after {
+  content: '';
+  position: absolute;
+  inset: 124% 0 auto;
+  height: 2px;
+  background: var(--accent);
 }
 
 .pdf-hit[data-current] {
   border-radius: 2px;
   background: color-mix(in srgb, var(--accent) 55%, transparent);
-  box-shadow: none;
   outline: 1.5px solid var(--accent);
 }
 

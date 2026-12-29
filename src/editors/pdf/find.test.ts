@@ -55,13 +55,37 @@ describe('what does not tell words apart', () => {
       item('an exam-', 0, 0, { endOfLine: true }),
       item('ple of it', 0, 14),
     ]);
-    expect(index.text).toBe('an example of it');
-    const [hit] = findIn(index, 'example');
+    const [hit, ...more] = findIn(index, 'example');
+    expect(more).toEqual([]);
     // Both halves are marked; the hyphen is not part of the match.
     expect(hitParts(index, hit!)).toEqual([
       { item: 0, from: 3, to: 7 },
       { item: 1, from: 0, to: 3 },
     ]);
+  });
+
+  it('finds a word whose own hyphen ends the line with the hyphen, and without it', () => {
+    const index = indexPage([
+      item('a well-', 0, 0, { endOfLine: true }),
+      item('known one, well-known', 0, 14),
+    ]);
+    const halves = [
+      { item: 0, from: 2, to: 6 },
+      { item: 1, from: 0, to: 5 },
+    ];
+    expect(findIn(index, 'wellknown').map((hit) => hitParts(index, hit))).toEqual([halves]);
+    // As it is written too: there, and where it stands on one line.
+    expect(findIn(index, 'well-known').map((hit) => hitParts(index, hit))).toEqual([
+      halves,
+      [{ item: 1, from: 11, to: 21 }],
+    ]);
+    expect(findIn(index, 'a well-known one')).toHaveLength(1);
+
+    // A word the line broke is found the same two ways, and not as two words.
+    const broken = indexPage([item('exam-', 0, 0, { endOfLine: true }), item('ple', 0, 14)]);
+    expect(findIn(broken, 'example')).toHaveLength(1);
+    expect(findIn(broken, 'exam-ple')).toHaveLength(1);
+    expect(findIn(broken, 'exam ple')).toEqual([]);
   });
 
   it('keeps a hyphen that is not a line break, or is not inside a word', () => {
