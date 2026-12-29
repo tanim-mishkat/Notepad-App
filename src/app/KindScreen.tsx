@@ -7,6 +7,7 @@ import FileRow from '../files/FileRow';
 import { useNewItem, useOpenWhenReady } from '../files/useOpen';
 import Button from '../ui/Button';
 import EmptyState from '../ui/EmptyState';
+import { toast } from '../ui/toast';
 import TopBar from '../ui/TopBar';
 import { KINDS, type KindAction } from './kinds';
 
@@ -19,7 +20,7 @@ type Picked = { open: boolean; items: Item[] };
 const NONE: Picked = { open: false, items: [] };
 
 export default function KindScreen({ kind }: { kind: WorkKind }) {
-  const { label, actions, empty } = KINDS[kind];
+  const { label, actions, empty, newAsNote } = KINDS[kind];
   const items = useLiveQuery(() => listByKind(kind), [kind]);
   const newItem = useNewItem();
   const openWhenReady = useOpenWhenReady();
@@ -28,7 +29,13 @@ export default function KindScreen({ kind }: { kind: WorkKind }) {
   const [combine, setCombine] = useState({ ...NONE, made: false });
 
   const run: Record<KindAction, { label: string; onClick: () => void }> = {
-    new: { label: 'New', onClick: () => newItem({ kind }) },
+    new: {
+      label: 'New',
+      onClick: () => {
+        void newItem({ kind: newAsNote ? 'note' : kind });
+        if (newAsNote) toast(newAsNote);
+      },
+    },
     open: {
       label: 'Open',
       // A single file opens. Several stay in the list; images can be converted together.

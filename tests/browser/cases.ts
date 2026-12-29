@@ -8,6 +8,7 @@ import {
   type OutFormat,
   type Output,
 } from '../../src/editors/image/engine';
+import { docCases } from './doc';
 import {
   blocks,
   canvasOf,
@@ -457,7 +458,9 @@ async function run(name: string): Promise<Report> {
   };
   const before = workerResults;
   try {
-    await (CASES[name] ?? pdfCases[name])(check, (text) => report.notes.push(text));
+    await (CASES[name] ?? pdfCases[name] ?? docCases[name])(check, (text) =>
+      report.notes.push(text),
+    );
   } catch (error) {
     check(false, String(error));
   }
@@ -473,4 +476,4 @@ declare global {
   }
 }
 
-window.suite = { names: Object.keys({ ...CASES, ...pdfCases }), hasWorkerPath, run };
+window.suite = { names: Object.keys({ ...CASES, ...pdfCases, ...docCases }), hasWorkerPath, run };

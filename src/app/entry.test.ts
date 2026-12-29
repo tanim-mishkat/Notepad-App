@@ -36,7 +36,24 @@ function loadedWith(file: string) {
 const IMAGE_TOOLS = '/src/editors/image/';
 /** Loaded only on demand itself, and the one other place that may import the image engine. */
 const PDF_TOOLS = '/src/editors/pdf/';
+const DOC_TOOLS = '/src/editors/doc/';
+/** What the Word viewer shares with the PDF viewer: none of it touches the PDF engine. */
+const SHARED = ['SearchBar.tsx', 'find.ts', 'layout.ts', 'links.ts'].map(
+  (name) => `${PDF_TOOLS}${name}`,
+);
 const isTest = (file: string) => /\.test\.tsx?$/.test(file);
+
+/** Everything that loads with `file`, itself included. */
+function reach(file: string) {
+  const files = new Set([file]);
+  const packages = new Set<string>();
+  for (const next of files) {
+    const loaded = loadedWith(next);
+    loaded.files.forEach((target) => files.add(target));
+    loaded.packages.forEach((name) => packages.add(name));
+  }
+  return { files: [...files], packages: [...packages] };
+}
 
 describe('the image tools', () => {
   it('are found behind a comment with an apostrophe in an import', () => {
@@ -100,8 +117,13 @@ describe('the PDF engine', () => {
     );
     const leaks = outside.flatMap((file) => {
       const { files, packages } = loadedWith(file);
+      // The Word viewer borrows the parts that are no engine's.
+      const borrowed = (target: string) => file.startsWith(DOC_TOOLS) && SHARED.includes(target);
       return [
-        ...files.filter((target) => target.startsWith(PDF_TOOLS) || CONVERTERS.includes(target)),
+        ...files.filter(
+          (target) =>
+            (target.startsWith(PDF_TOOLS) && !borrowed(target)) || CONVERTERS.includes(target),
+        ),
         ...packages.filter((name) => LIBRARIES.test(name)),
       ].map((target) => `${file} -> ${target}`);
     });
@@ -135,5 +157,47 @@ describe('the PDF engine', () => {
     }
     expect([...files]).toContain('/src/editors/pdf/engine/render.ts');
     expect([...packages].filter((name) => LIBRARIES.test(name))).toEqual([]);
+  });
+});
+
+describe('the Word viewer', () => {
+  const LIBRARIES = /^(docx-preview|jszip)$/;
+
+  it('is not in the first bundle, nor its library', () => {
+    const first = reach('/src/main.tsx');
+    expect(first.files.filter((file) => file.startsWith(DOC_TOOLS))).toEqual([]);
+    expect(first.packages.filter((name) => LIBRARIES.test(name))).toEqual([]);
+  });
+
+  it('is reached from outside only by import()', () => {
+    const outside = Object.keys(sources).filter(
+      (file) => !file.startsWith(DOC_TOOLS) && !isTest(file),
+    );
+    const leaks = outside.flatMap((file) => {
+      const { files, packages } = loadedWith(file);
+      return [
+        ...files.filter((target) => target.startsWith(DOC_TOOLS)),
+        ...packages.filter((name) => LIBRARIES.test(name)),
+      ].map((target) => `${file} -> ${target}`);
+    });
+    expect(leaks).toEqual([]);
+    expect(sources['/src/app/ItemScreen.tsx']).toContain("import('../editors/doc/DocScreen')");
+  });
+
+  it('draws nothing until a document is read: the renderer comes by import()', () => {
+    const screen = reach('/src/editors/doc/DocScreen.tsx');
+    expect(screen.files).toContain('/src/editors/doc/render.ts');
+    expect(screen.packages).not.toContain('docx-preview');
+    expect(sources['/src/editors/doc/render.ts']).toContain("import('docx-preview')");
+  });
+
+  it('brings no PDF engine with what it borrows from the PDF viewer', () => {
+    const screen = reach('/src/editors/doc/DocScreen.tsx');
+    const borrowed = screen.files.filter((file) => file.startsWith(PDF_TOOLS));
+    expect(borrowed.length).toBeGreaterThan(0);
+    expect(borrowed.filter((file) => !SHARED.includes(file))).toEqual([
+      '/src/editors/pdf/textLayer.ts',
+    ]);
+    expect(screen.packages.filter((name) => /pdfjs-dist|pdf-lib/.test(name))).toEqual([]);
   });
 });

@@ -4,6 +4,7 @@ import { Blob as NodeBlob } from 'node:buffer';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createItem, db } from '../db';
 import type * as Actions from '../files/actions';
+import { useToast } from '../ui/toast';
 import KindScreen from './KindScreen';
 
 const actions = vi.hoisted(() => ({ pickAndImport: vi.fn() }));
@@ -125,4 +126,19 @@ describe('several images opened from Images', () => {
       { timeout: 15_000 },
     );
   }, 30_000);
+});
+
+describe('the Doc screen', () => {
+  it('opens a Word file or starts one as a note, and says so', async () => {
+    render(<KindScreen kind="doc" />);
+    expect(await screen.findByText('Open a Word file, or write one as a note.')).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Open' })).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'New' }));
+
+    await waitFor(async () => expect(await db.items.count()).toBe(1));
+    const [note] = await db.items.toArray();
+    expect(note.kind).toBe('note');
+    await waitFor(() => expect(location.pathname).toContain(note.id));
+    expect(useToast.getState().current?.message).toBe('Write here, then export as Word.');
+  });
 });
