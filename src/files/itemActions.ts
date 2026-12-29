@@ -27,12 +27,13 @@ const closing = (run: () => unknown) => () => {
 };
 
 /** Keeps the sheet up while `task` runs, so its row can show progress. */
-async function working(task: () => Promise<unknown>) {
+async function working(task: (shown: () => boolean) => Promise<unknown>) {
   const { open, seq } = useItemSheet.getState();
   if (!open) return;
-  await task();
-  // Unless it was dismissed meanwhile and something else is showing.
-  if (useItemSheet.getState().seq === seq) closeSheet();
+  // False once it is dismissed, or something else is showing.
+  const shown = () => useItemSheet.getState().open && useItemSheet.getState().seq === seq;
+  await task(shown);
+  if (shown()) closeSheet();
 }
 
 /** Formats this item can be turned into. A note's text is Markdown. */
@@ -67,7 +68,7 @@ function conversionActions(item: Item): Action[] {
     actions.push({
       label: 'Save as note',
       icon: FilePlus2,
-      onClick: () => working(() => saveAsNote(item.id)),
+      onClick: () => working((shown) => saveAsNote(item.id, shown)),
     });
   }
   return actions;

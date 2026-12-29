@@ -8,7 +8,7 @@ import IconButton from '../../ui/IconButton';
 import Sheet from '../../ui/Sheet';
 import { toast } from '../../ui/toast';
 import { TopBarSlot } from '../../ui/topBarSlot';
-import { isLossless } from './markdown';
+import { canOpen, isLossless } from './markdown';
 import RichText from './RichText';
 import { useKeyboardInset } from './useKeyboardInset';
 
@@ -113,6 +113,7 @@ export default function NoteEditor({ item }: { item: Item }) {
           onCancel={() => setConfirming(false)}
           onConfirm={() => {
             setConfirming(false);
+            if (!canOpen(text)) return void toast('This note is too complex for the rich view.');
             setAccepted(true);
             show('rich');
           }}

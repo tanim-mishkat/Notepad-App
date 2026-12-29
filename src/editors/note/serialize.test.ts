@@ -1,11 +1,13 @@
-// @vitest-environment node
+// @vitest-environment jsdom
 import { getSchema, type JSONContent } from '@tiptap/core';
 import { Fragment, type Node } from '@tiptap/pm/model';
 import { EditorState, type Transaction } from '@tiptap/pm/state';
 import { canJoin, canSplit } from '@tiptap/pm/transform';
 import { describe, expect, it } from 'vitest';
 import { noteExtensions } from './extensions';
-import { parseMarkdown, serializeDocument, serializeMarkdown } from './markdown';
+import { serializeMarkdown } from './markdown';
+import { readDocument } from './read';
+import { writeDocument } from './write';
 
 const DOCS = 150;
 const EDITS = 12;
@@ -48,7 +50,9 @@ const paragraph = () => node('paragraph', chance(0.15) ? [] : inline());
 function list(depth: number): JSONContent {
   const type = pick(['bulletList', 'orderedList', 'taskList']);
   const items = times(1 + below(3), () => {
-    const nested = depth < 2 && chance(0.2) ? [list(depth + 1)] : [];
+    // Deep, with other blocks inside items, as each item is remembered on its own.
+    const inside = () => pick([() => list(depth + 1), () => list(depth + 1), code, table])();
+    const nested = depth < 4 && chance(depth < 2 ? 0.3 : 0.2) ? [inside()] : [];
     return type === 'taskList'
       ? node('taskItem', [paragraph(), ...nested], { checked: chance(0.5) })
       : node('listItem', [paragraph(), ...nested]);
@@ -136,6 +140,19 @@ const EDITS_BY_KIND: ((state: EditorState) => Transaction | null)[] = [
     const at = cursor(doc);
     return at && canSplit(doc, at.pos) ? tr.split(at.pos) : null;
   },
+  // A new list item, or the two halves of one.
+  ({ doc, tr }) => {
+    const at = cursor(doc);
+    return at && canSplit(doc, at.pos, 2) ? tr.split(at.pos, 2) : null;
+  },
+  // The same item object under another list, number or depth.
+  ({ doc, tr }) => {
+    const items: { pos: number; node: Node }[] = [];
+    doc.descendants((child, pos) => {
+      if (child.type.name === 'listItem') items.push({ pos, node: child });
+    });
+    return items.length ? tr.insert(pick(items).pos, pick(items).node) : null;
+  },
   ({ doc, tr }) => {
     const { from } = pick(spans(doc));
     return from > 0 && canJoin(doc, from) ? tr.join(from) : null;
@@ -159,7 +176,7 @@ const EDITS_BY_KIND: ((state: EditorState) => Transaction | null)[] = [
 
 const full = (doc: Node) => serializeMarkdown(doc.toJSON() as JSONContent);
 
-describe('serializeDocument', () => {
+describe('writeDocument', () => {
   it.each([
     [[node('paragraph')]],
     [[node('paragraph', [{ type: 'text', text: '  ' }]), node('paragraph')]],
@@ -168,7 +185,7 @@ describe('serializeDocument', () => {
     [[list(2), list(2), code(), table(), paragraph()]],
   ])('matches the full serializer on edge document %#', (content) => {
     const doc = schema.nodeFromJSON(node('doc', content));
-    expect(serializeDocument(doc)).toBe(full(doc));
+    expect(writeDocument(doc)).toBe(full(doc));
   });
 
   it('matches the full serializer after every random edit', () => {
@@ -177,7 +194,7 @@ describe('serializeDocument', () => {
     for (let i = 0; i < DOCS; i++) {
       const doc = schema.topNodeType.create(null, times(1 + below(6), block));
       let state = EditorState.create({ doc });
-      expect(serializeDocument(state.doc)).toBe(full(state.doc));
+      expect(writeDocument(state.doc)).toBe(full(state.doc));
       for (let step = 0; step < EDITS; step++) {
         let next: Transaction | null = null;
         try {
@@ -187,7 +204,7 @@ describe('serializeDocument', () => {
         }
         if (!next?.docChanged) continue;
         state = state.apply(next);
-        expect(serializeDocument(state.doc)).toBe(full(state.doc));
+        expect(writeDocument(state.doc)).toBe(full(state.doc));
         compared++;
       }
     }
@@ -216,20 +233,21 @@ describe('brackets', () => {
     ['see a[i] here', 'see a[i] here'],
     ['mid [x] line', 'mid [x] line'],
     ['[1] first', '[1] first'],
-    ['[x] first', '\\[x\\] first'],
-    ['[a](b)', '\\[a\\](b)'],
-    ['[a]: b', '\\[a\\]: b'],
-    ['[a][b]', '\\[a\\]\\[b\\]'],
-    ['[[w]]', '\\[\\[w\\]\\]'],
-    ['[^1] [!NOTE]', '\\[^1\\] \\[!NOTE\\]'],
-    ['a) first', 'a\\) first'],
-    ['iv. then', 'iv\\. then'],
+    // Only what could open a link, an image or a box is escaped.
+    ['[x] first', '\\[x] first'],
+    ['[a](b)', '\\[a](b)'],
+    ['[a]: b', '\\[a]: b'],
+    ['[a][b]', '\\[a]\\[b]'],
+    ['[[w]]', '\\[\\[w]]'],
+    ['[^1] [!NOTE]', '\\[^1] \\[!NOTE]'],
+    ['a) first', 'a) first'],
+    ['iv. then', 'iv. then'],
     ['Mr. Smith', 'Mr. Smith'],
     ['a - [ ] b', 'a - [ ] b'],
   ])('writes %s as %s', (typed, stored) => {
     const paragraph = node('paragraph', [text(typed)]);
     expect(serializeMarkdown(node('doc', [paragraph]))).toBe(stored);
-    expect(parseMarkdown(stored).content).toEqual([paragraph]);
+    expect(readDocument(stored).content).toEqual([paragraph]);
   });
 
   it('reads any bracket text back as it was typed', () => {
@@ -248,10 +266,31 @@ describe('brackets', () => {
         : [text(typed)];
       const doc = schema.nodeFromJSON(node('doc', [pick(CONTAINERS)(content)]));
       const markdown = serializeMarkdown(doc.toJSON() as JSONContent);
-      const back = schema.nodeFromJSON(parseMarkdown(markdown));
+      const back = schema.nodeFromJSON(readDocument(markdown));
       expect(back.toJSON(), `${JSON.stringify(typed)} -> ${JSON.stringify(markdown)}`).toEqual(
         doc.toJSON(),
       );
     }
+  });
+});
+
+describe('code block info', () => {
+  it.each(['a\\*b', '&amp;', '`x', '~y'])('keeps %j', (language) => {
+    const block = node('codeBlock', [{ type: 'text', text: 'z' }], { language });
+    const stored = serializeMarkdown(node('doc', [block]));
+    expect(readDocument(stored).content).toEqual([block]);
+  });
+});
+
+describe('lines in a list', () => {
+  it('indents a code line that begins with a separator', () => {
+    const code = {
+      type: 'codeBlock',
+      attrs: { language: null },
+      content: [{ type: 'text', text: 'a\n\u2028b' }],
+    };
+    const item = node('listItem', [node('paragraph', [{ type: 'text', text: 'x' }]), code]);
+    const stored = serializeMarkdown(node('doc', [node('bulletList', [item])]));
+    expect(readDocument(stored).content?.[0]?.content?.[0]?.content?.[1]).toEqual(code);
   });
 });

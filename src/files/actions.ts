@@ -148,8 +148,11 @@ export async function exportAs(id: string, to: Format) {
   }
 }
 
-/** Adds a note beside the item and opens it. The item itself is not changed. */
-export async function saveAsNote(id: string) {
+/**
+ * Adds a note beside the item and opens it, unless the user has moved on by then.
+ * The item itself is not changed.
+ */
+export async function saveAsNote(id: string, waiting: () => boolean = () => true) {
   try {
     const source = await readItem(id);
     if (!source) return;
@@ -157,7 +160,8 @@ export async function saveAsNote(id: string) {
     const content = await (await convert(asFile(source), 'md')).text();
     const name = baseName(item.name);
     const note = await createItem({ kind: 'note', name, parentId: item.parentId, content });
-    navigate(itemHref(note), { state: { inApp: true } });
+    if (waiting()) navigate(itemHref(note), { state: { inApp: true } });
+    else toast('Saved as a note');
   } catch (error) {
     toastError(error, 'Could not save this as a note.');
   }

@@ -1,16 +1,13 @@
 // @vitest-environment jsdom
-import { getSchema, type JSONContent } from '@tiptap/core';
+import { generateHTML, getSchema, type JSONContent } from '@tiptap/core';
 import { describe, expect, it } from 'vitest';
 import { noteExtensions } from './extensions';
-import {
-  htmlToMarkdown,
-  isLossless,
-  markdownToHtml,
-  normalizeMarkdown,
-  parseMarkdown,
-  serializeMarkdown,
-} from './markdown';
+import { htmlToMarkdown, isLossless, serializeMarkdown } from './markdown';
+import { readDocument } from './read';
 import { toLinkHref } from './links';
+
+const normalizeMarkdown = (markdown: string) => serializeMarkdown(readDocument(markdown));
+const markdownToHtml = (markdown: string) => generateHTML(readDocument(markdown), noteExtensions);
 
 const FIXTURE = `# Title
 
@@ -99,25 +96,25 @@ describe('Markdown round trip', () => {
   ])('keeps literal text %s as a paragraph', (text) => {
     const paragraph = { type: 'paragraph', content: [{ type: 'text', text }] };
     const markdown = serializeMarkdown({ type: 'doc', content: [paragraph] });
-    expect(parseMarkdown(markdown).content).toEqual([paragraph]);
+    expect(readDocument(markdown).content).toEqual([paragraph]);
   });
 
   it('keeps blank lines and backticks inside code blocks', () => {
-    for (const source of ['one\n\n\n\n\n\ntwo', '````\n```\nx\n```\n````']) {
+    for (const source of ['```\none\n\n\n\n\n\ntwo\n```', '````\n```\nx\n```\n````']) {
       expect(normalizeMarkdown(source)).toBe(source);
     }
   });
 
   // Task lists are cut out before parsing, so their edges need a check of their own.
   it('reads a task list written directly under a paragraph', () => {
-    const blocks = parseMarkdown('text\n- [ ] task').content!.map((block) => block.type);
+    const blocks = readDocument('text\n- [ ] task').content!.map((block) => block.type);
     expect(blocks).toEqual(['paragraph', 'taskList']);
   });
 
   it('ends a task list where the next unindented block starts', () => {
     const source =
       '- [ ] a\n  - [x] nested\n\n  ```\n  code\n  ```\n\ntext\n\n- [ ] b\n\n# Heading\n\n- plain';
-    const types = parseMarkdown(source).content?.map((node) => node.type);
+    const types = readDocument(source).content?.map((node) => node.type);
     expect(types).toEqual(['taskList', 'paragraph', 'taskList', 'heading', 'bulletList']);
     expect(normalizeMarkdown(normalizeMarkdown(source))).toBe(normalizeMarkdown(source));
   });
@@ -132,8 +129,6 @@ describe('Markdown round trip', () => {
     ['link definitions', '[//]: # (hidden)\n\ntext'],
     ['wiki links', 'see [[Other note]]'],
     ['callouts', '> [!NOTE]\n> text'],
-    ['linked images', '[![badge](b.png)](https://example.com)'],
-    ['entities it cannot keep', 'a &copy; b'],
   ])('flags %s as unsupported', (_, source) => {
     expect(isLossless(source)).toBe(false);
   });
@@ -258,5 +253,15 @@ describe('emphasis next to punctuation', () => {
         typed.join('').replace(/\s/g, ''),
       );
     }
+  });
+});
+
+describe('thousands of unclosed asterisks', () => {
+  // Matching them up takes quadratic time, so they are read as the characters they are.
+  it('are read as typed, in source mode', () => {
+    const text = '*a '.repeat(30_000).trim();
+    expect(isLossless(text)).toBe(false);
+    const [paragraph] = readDocument(text).content!;
+    expect(paragraph!.content).toEqual([{ type: 'text', text }]);
   });
 });
