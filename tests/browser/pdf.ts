@@ -26,6 +26,19 @@ import {
   resizePages,
   type Mark,
 } from '../../src/editors/pdf/engine';
+import { answered, controlsOn, type Values } from '../../src/editors/pdf/fill';
+import {
+  HIGHLIGHT_INKS,
+  highlightOf,
+  inkOf as strokeOf,
+  markupReducer,
+  moved,
+  noMarks,
+  pagePoint,
+  PEN_INKS,
+  shapeOf,
+  toMarks,
+} from '../../src/editors/pdf/markup';
 import { canvasOf, distance, encode, oriented, perPixel, read, type Box, type RGB } from './images';
 
 type Check = (ok: boolean, what: string) => void;
@@ -1211,5 +1224,117 @@ export const pdfCases: Record<string, Case> = {
     const [text] = await extractText(pdf);
     check(text === '日本語', `read ${text}`);
     check(inked(await draw(pdf), { x: 20, y: 74, width: 80, height: 30 }) > 80, 'not drawn');
+  },
+
+  // What the screen makes of a finger on a zoomed, scrolled page is what the file is given.
+  async 'pdf marks, as the screen places them'(check) {
+    const doc = await PDFDocument.create();
+    doc.addPage([300, 400]);
+    doc.addPage([500, 260]).setRotation(degrees(90));
+    const pdf = toBlob(await doc.save());
+    const { pages } = await info(pdf);
+    const sizes = pages.map(({ width, height }) => `${width}x${height}`).join();
+    check(sizes === '300x400,260x500', `shown as ${sizes}`);
+
+    const [black, red, blue] = PEN_INKS.map((ink) => ink.value);
+    let state = noMarks;
+    const add = (mark: Mark) => (state = markupReducer(state, { type: 'add', mark }));
+    for (const [page, size] of pages.entries()) {
+      // Where the page is on the screen, and how many pixels a point is there.
+      const [scale, box] = [1.7 + page, { left: 37 - 400 * page, top: -212 }];
+      const on = (x: number, y: number) =>
+        pagePoint(box.left + x * scale, box.top + y * scale, box, scale, size);
+      add(strokeOf(page, [on(40, 300), on(140, 300)], { color: red!, width: 8 }));
+      add(shapeOf(page, 'rect', on(150, 100), on(230, 180), { color: blue!, width: 8 }));
+      add(highlightOf(page, on(40, 40), on(120, 70), HIGHLIGHT_INKS[0]!.value));
+      const [x, y] = on(60, 200);
+      add({ type: 'text', page, x, y, text: 'Seen', size: 24, color: black! });
+    }
+    // The first line is dragged down; a step taken back and put back changes nothing.
+    const line = state.marks[0]!;
+    state = markupReducer(state, { type: 'change', id: line.id, mark: moved(line, 0, 40) });
+    state = markupReducer(markupReducer(state, { type: 'undo' }), { type: 'redo' });
+
+    const out = await applyMarks(pdf, toMarks(state.marks));
+    for (const page of pages.keys()) {
+      const picture = await draw(out, page);
+      const at = (label: string, x: number, y: number, want: RGB) =>
+        near(check, picture.at(x, y), want, `page ${page + 1} ${label}`);
+      at('line', 90, page === 0 ? 340 : 300, [217, 45, 32]);
+      at('where the line was', 90, page === 0 ? 300 : 340, [255, 255, 255]);
+      at('box edge', 150, 140, [26, 86, 219]);
+      at('inside the box', 190, 140, [255, 255, 255]);
+      at('highlight', 80, 55, [255, 232, 102]);
+      at('beside the highlight', 130, 55, [255, 255, 255]);
+      const text = inked(picture, { x: 60, y: 200, width: 70, height: 28 });
+      check(text > 100, `page ${page + 1}: text ${text} pixels`);
+    }
+  },
+
+  // The answers the screen keeps are the ones the saved form gives back.
+  async 'pdf form, as the screen answers it'(check) {
+    const doc = await PDFDocument.create();
+    const page = doc.addPage([300, 300]);
+    const form = doc.getForm();
+    const name = form.createTextField('name');
+    name.setMaxLength(8);
+    name.addToPage(page, { x: 20, y: 250, width: 200, height: 24 });
+    form.createCheckBox('agree').addToPage(page, { x: 20, y: 210, width: 16, height: 16 });
+    const via = form.createRadioGroup('via');
+    via.addOptionToPage('mail', page, { x: 20, y: 170, width: 16, height: 16 });
+    via.addOptionToPage('post', page, { x: 60, y: 170, width: 16, height: 16 });
+    via.select('mail');
+    const country = form.createDropdown('country');
+    country.addOptions(['Canada', 'Chile']);
+    country.select('Canada');
+    country.addToPage(page, { x: 20, y: 130, width: 120, height: 20 });
+    const langs = form.createOptionList('langs');
+    langs.addOptions(['bn', 'en', 'fr']);
+    langs.enableMultiselect();
+    langs.addToPage(page, { x: 20, y: 40, width: 120, height: 60 });
+    const pdf = toBlob(await doc.save());
+
+    const fields = await readForm(pdf);
+    const laid = controlsOn(fields, 0).map(({ field, widget }) => [field.name, widget.rect.y]);
+    // From the top of the page, as a control is put over it.
+    const want = [
+      ['name', 26],
+      ['agree', 74],
+      ['via', 114],
+      ['via', 114],
+      ['country', 150],
+      ['langs', 200],
+    ];
+    check(JSON.stringify(laid) === JSON.stringify(want), `laid out ${JSON.stringify(laid)}`);
+
+    const post = fields.find((field) => field.name === 'via')!.widgets[1]!.option!;
+    let values: Values = {};
+    const answer = (field: string, value: Values[string]) =>
+      (values = answered(fields, values, field, value));
+    answer('name', 'Ada Lovelace');
+    answer('agree', true);
+    answer('via', post);
+    answer('langs', ['fr', 'bn']);
+    answer('country', 'Chile');
+    // Put back as the file has it, then answered again.
+    answer('country', 'Canada');
+    check(!('country' in values), "an answer that is the file's own was kept");
+    answer('country', 'Chile');
+
+    const out = await fillForm(pdf, values);
+    const back = Object.fromEntries(
+      (await readForm(out)).map((field) => [field.name, field.value]),
+    );
+    const got = { ...back, langs: [...(back.langs as string[])].sort() };
+    const filled = {
+      name: 'Ada Love',
+      agree: true,
+      via: post,
+      country: 'Chile',
+      langs: ['bn', 'fr'],
+    };
+    check(JSON.stringify(got) === JSON.stringify(filled), `read back ${JSON.stringify(got)}`);
+    // Still a form: it can be answered again.
+    check((await info(out)).hasForm, 'no longer a form');
   },
 };

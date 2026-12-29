@@ -7,8 +7,10 @@ import {
   defaultUnit,
   editedName,
   extractName,
+  filledName,
   fromImagesName,
   inUnit,
+  markedName,
   mergedName,
   otherLevel,
   pageImageName,
@@ -93,6 +95,14 @@ describe('names', () => {
     expect(editedName('Chapter 2.pdf')).toBe('Chapter 2 (edited).pdf');
     expect(compressedName('Report (edited).PDF')).toBe('Report (compressed).pdf');
     expect(resizedName('Report')).toBe('Report (resized).pdf');
+  });
+
+  it('marks a marked-up or filled-in copy the same way, in place of the last mark', () => {
+    expect(markedName('Report.pdf')).toBe('Report (marked).pdf');
+    expect(filledName('Report.pdf')).toBe('Report (filled).pdf');
+    expect(markedName('Report (filled) 2.pdf')).toBe('Report (marked).pdf');
+    expect(filledName('Report (marked).pdf')).toBe('Report (filled).pdf');
+    expect(editedName('Report (marked).pdf')).toBe('Report (edited).pdf');
   });
 
   it('keeps a name whose dot is not an extension', () => {

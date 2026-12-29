@@ -1,7 +1,7 @@
 import 'fake-indexeddb/auto';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { Blob as NodeBlob } from 'node:buffer';
-import { useImperativeHandle, useState, type Ref } from 'react';
+import { useImperativeHandle, useState, type ComponentType, type Ref } from 'react';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createItem, db, getBlob, listChildren, type Item } from '../../db';
 import ItemSheet from '../../files/ItemSheet';
@@ -11,6 +11,7 @@ import { useToast } from '../../ui/toast';
 import { TopBarSlot } from '../../ui/topBarSlot';
 import type * as Engine from './engine';
 import { PdfError } from './engine';
+import type { LayerProps } from './PageView';
 import PdfScreen from './PdfScreen';
 import type { ViewerHandle } from './Viewer';
 
@@ -20,24 +21,32 @@ const platform = vi.hoisted(() => ({ saveFile: vi.fn(), shareFile: vi.fn(), pick
 vi.mock('../../platform', () => platform);
 
 // The pages are drawn in a real browser; here the viewer is where they would be.
+// Its first page is laid out a pixel to a point, so that what is done on it can be told.
 const viewer = vi.hoisted(() => ({ goTo: vi.fn(), page: 0 }));
 vi.mock('./Viewer', () => ({
   default: function Viewer({
     ref,
     hits,
     asked,
+    layer: Layer,
   }: {
     ref: Ref<ViewerHandle>;
     hits?: unknown[];
     asked?: number;
+    layer?: ComponentType<LayerProps>;
   }) {
     useImperativeHandle(ref, () => ({
       goTo: viewer.goTo,
       zoomBy: () => {},
       resetZoom: () => {},
       page: () => viewer.page,
+      centre: () => ({ page: viewer.page, x: 306, y: 396 }),
     }));
-    return <div data-testid="viewer" data-hits={hits ? 'on' : 'off'} data-asked={asked} />;
+    return (
+      <div data-testid="viewer" data-hits={hits ? 'on' : 'off'} data-asked={asked}>
+        {Layer && <Layer page={0} size={{ width: 612, height: 792 }} view={1} />}
+      </div>
+    );
   },
 }));
 
@@ -156,7 +165,7 @@ function deferred<T>() {
 const said = () => useToast.getState().current;
 /** Time for what follows a goodbye to have been said, if it is going to be. */
 const settle = () => act(() => new Promise<void>((resolve) => setTimeout(resolve, 60)));
-const VIEW_TOOLS = ['Find', 'Pages', 'Compress', 'Resize pages', 'Save as images'];
+const VIEW_TOOLS = ['Find', 'Pages', 'Mark up', 'Compress', 'Resize pages', 'Save as images'];
 /** The rows of the file's own menu, as the top bar's More opens it. */
 function menu(item: Item) {
   act(() => openSheet('actions', [item]));

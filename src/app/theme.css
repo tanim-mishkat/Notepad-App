@@ -21,6 +21,8 @@
   --float: 0 0 #0000;
   /* A document's page, which is white in either theme: the file says what is on it. */
   --paper: #fff;
+  /* What is written on it by hand or typed into its fields: dark in either theme. */
+  --paper-ink: #111;
   /* What pages lie on, read or arranged: the ground itself in the dark, grey under white paper. */
   --desk: var(--bg);
   --accent: var(--text);

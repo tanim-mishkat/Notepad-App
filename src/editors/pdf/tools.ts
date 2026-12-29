@@ -80,7 +80,7 @@ export const pixelSize = ({ width, height }: Size, dpi: number): Size => ({
 
 /** Only `.pdf` is taken off: "Report v1.2" is a whole name. */
 const stemOf = (name: string) => (/\.pdf$/i.test(name) ? baseName(name) : name);
-const MARKS = ['edited', 'compressed', 'resized', 'merged'];
+const MARKS = ['edited', 'compressed', 'resized', 'merged', 'marked', 'filled'];
 const marked = (name: string, mark: string) => `${withoutMark(stemOf(name), MARKS)} (${mark}).pdf`;
 
 export const editedName = (name: string) => marked(name, 'edited');
@@ -88,6 +88,8 @@ export const compressedName = (name: string) => marked(name, 'compressed');
 export const resizedName = (name: string) => marked(name, 'resized');
 
 export const mergedName = (name: string) => marked(name, 'merged');
+export const markedName = (name: string) => marked(name, 'marked');
+export const filledName = (name: string) => marked(name, 'filled');
 
 /** Pages are counted from 1 in names, as on screen. */
 const pagesMark = (first: number, last: number) =>

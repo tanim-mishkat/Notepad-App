@@ -1,20 +1,32 @@
 import {
+  ArrowDown,
   ArrowLeft,
   ArrowRight,
+  ArrowUp,
+  Ellipsis,
   FilePlus2,
   FileWarning,
+  Highlighter,
   History,
+  ImagePlus,
   Images,
+  Info,
   LayoutGrid,
   LoaderCircle,
   Lock,
   MoveDiagonal,
+  Pencil,
   PencilLine,
+  Redo2,
   RotateCw,
   Scissors,
   Search,
+  Shapes,
   Shrink,
+  Signature,
+  TextCursorInput,
   Trash2,
+  Type,
   Undo2,
   ZoomIn,
   ZoomOut,
@@ -24,12 +36,14 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useMemo,
   useReducer,
   useRef,
   useState,
   type FormEvent,
   type KeyboardEvent,
   type MouseEvent,
+  type ReactNode,
 } from 'react';
 import { createPortal } from 'react-dom';
 import { navigate } from 'wouter/use-browser-location';
@@ -40,6 +54,7 @@ import type { Item } from '../../db';
 import { exportItem, itemHref } from '../../files/actions';
 import { errorMessage } from '../../files/errors';
 import { setPending } from '../../files/pending';
+import ActionList from '../../ui/ActionList';
 import Button from '../../ui/Button';
 import { COLUMN } from '../../ui/column';
 import { useDismissable } from '../../ui/dismiss';
@@ -54,10 +69,23 @@ import { useSingleFlight } from '../../ui/useSingleFlight';
 import { useWide } from '../../ui/useWide';
 import { discardWithUndo, dropDraft, wantedDraft } from '../drafts';
 import NumberField from '../image/NumberField';
+import { useKeyboardInset } from '../note/useKeyboardInset';
 import { blobId } from '../read';
 import AddPagesSheet, { type Added } from './AddPagesSheet';
 import CompressSheet from './CompressSheet';
-import { assemble, open as openPdf, type PdfDocument, type PdfError } from './engine';
+import {
+  applyMarks,
+  assemble,
+  fillForm,
+  open as openPdf,
+  type PdfDocument,
+  type PdfError,
+} from './engine';
+import type { Values } from './fill';
+import FillLayer from './FillLayer';
+import MarkLayer from './MarkLayer';
+import MarkOptions from './MarkOptions';
+import { toMarks, type DrawTool, type Placed } from './markup';
 import Organiser from './Organiser';
 import {
   initialPages,
@@ -72,10 +100,21 @@ import './pdf.css';
 import ResizeSheet from './ResizeSheet';
 import { savePdfBeside } from './save';
 import SearchBar from './SearchBar';
+import SignSheet from './SignSheet';
 import SplitSheet from './SplitSheet';
 import ToImagesSheet from './ToImagesSheet';
-import { DISCARDED, editedName, mergedName, refusal, VIEW_ONLY } from './tools';
+import {
+  DISCARDED,
+  editedName,
+  filledName,
+  markedName,
+  mergedName,
+  refusal,
+  VIEW_ONLY,
+} from './tools';
+import { FillContext, useFill } from './useFill';
 import { useFind } from './useFind';
+import { MarkupContext, useMarkup } from './useMarkup';
 import Viewer, { type ViewerHandle } from './Viewer';
 
 // First in the page, so that Tab reaches it before the pages. A phone shows it last, under
@@ -84,15 +123,42 @@ const BAR = 'order-last shrink-0 md:order-none md:border-b md:border-line';
 const BAR_INNER = `${COLUMN} md:flex md:min-h-14 md:items-center md:gap-2 md:px-2`;
 const ROW = 'border-t border-line pb-[env(safe-area-inset-bottom)] md:contents';
 const STEPS: Record<string, number> = { ArrowRight: 1, ArrowLeft: -1 };
-/** What is said of an arrangement that is not saved yet: here, and in the file's menu. */
-const UNSAVED = 'Unsaved page changes';
-const SAVE_FIRST = 'Save page changes to share or export.';
+/** The places where a file is changed. Only one holds unsaved changes at a time. */
+type Edits = 'pages' | 'markup' | 'fill';
+type Mode = 'view' | Edits;
 
-/** An arrangement left unsaved, with the files its added pages come from. */
-interface Draft {
-  state: OrganiseState;
-  added: Added[];
-}
+/**
+ * What is said of changes that are not saved yet: in the bar, in the file's menu, and on
+ * the way back to where they are saved.
+ */
+const PENDING: Record<Edits, { notice: string; menu: string; tool: string }> = {
+  pages: {
+    notice: 'Unsaved page changes',
+    menu: 'Save page changes to share or export.',
+    tool: 'Pages',
+  },
+  markup: {
+    notice: 'Unsaved marks',
+    menu: 'Save your marks to share or export.',
+    tool: 'Mark up',
+  },
+  fill: {
+    notice: 'Unsaved answers',
+    menu: 'Save your answers to share or export.',
+    tool: 'Fill',
+  },
+};
+const ENTERED: Record<Edits, string> = {
+  pages: 'Arranging pages',
+  markup: 'Marking up',
+  fill: 'Filling in the form',
+};
+
+/** What was left unsaved: an arrangement with the files its added pages come from, marks, or answers. */
+type Draft =
+  | { kind: 'pages'; state: OrganiseState; added: Added[] }
+  | { kind: 'markup'; marks: Placed[] }
+  | { kind: 'fill'; values: Values };
 
 interface Tool {
   label: string;
@@ -110,7 +176,18 @@ const NAMED =
   'flex h-14 min-w-0 flex-col items-center justify-center gap-0.5 rounded-xl text-text-2 -outline-offset-2 transition hover:bg-surface-2 hover:text-text active:scale-[0.97] active:bg-surface-2 aria-disabled:opacity-40 aria-pressed:text-accent';
 
 /** One tab stop; arrows move between the tools. With `named`, each says what it is. */
-function Toolbar({ label, tools, named }: { label: string; tools: Tool[]; named?: boolean }) {
+function Toolbar({
+  label,
+  tools,
+  named,
+  spread,
+}: {
+  label: string;
+  tools: Tool[];
+  named?: boolean;
+  /** Icons that fill the row of a phone between them. */
+  spread?: boolean;
+}) {
   const bar = useRef<HTMLDivElement>(null);
   const [current, setCurrent] = useState(0);
   const at = Math.min(current, tools.length - 1);
@@ -136,7 +213,7 @@ function Toolbar({ label, tools, named }: { label: string; tools: Tool[]; named?
       aria-label={label}
       onKeyDown={move}
       // Several named tools share the bar's width; one alone is only as wide as itself.
-      className={`flex min-w-0 ${named && tools.length > 1 ? 'flex-1 md:flex-none' : ''}`}
+      className={`flex min-w-0 ${named && tools.length > 1 ? 'flex-1 md:flex-none' : ''} ${spread ? 'flex-1 justify-between md:flex-none md:justify-start' : ''}`}
     >
       {tools.map(({ label, word, icon: Icon, run, popup, pressed, off }, index) => {
         const common = {
@@ -177,13 +254,45 @@ function Toolbar({ label, tools, named }: { label: string; tools: Tool[]; named?
   );
 }
 
+interface Held {
+  state: OrganiseState;
+  added: Added[];
+  marks: Placed[];
+  values: Values;
+}
+
+/** What leaving now would lose: as it is kept for coming back, and what it is made of. */
+function unsavedOf({
+  state,
+  added,
+  marks,
+  values,
+}: Held): { draft: Draft; of: unknown } | undefined {
+  if (!isUntouched(state)) return { draft: { kind: 'pages', state, added }, of: state.pages };
+  if (marks.length) return { draft: { kind: 'markup', marks }, of: marks };
+  if (Object.keys(values).length) return { draft: { kind: 'fill', values }, of: values };
+  return undefined;
+}
+
+/** One line about the file, over its pages. */
+function Strip({ children }: { children: ReactNode }) {
+  return (
+    <div className="shrink-0 border-b border-line">
+      <p className={`${COLUMN} flex items-start gap-2 px-4 py-2 text-sm text-text-2`}>
+        <Info size={16} className="mt-0.5 shrink-0" aria-hidden />
+        <span>{children}</span>
+      </p>
+    </div>
+  );
+}
+
 interface WorkspaceProps {
   item: Item;
   blob: Blob;
   doc: PdfDocument;
 }
 
-type SheetName = 'compress' | 'resize' | 'images' | 'split' | 'add' | 'jump';
+type SheetName = 'compress' | 'resize' | 'images' | 'split' | 'add' | 'jump' | 'more' | 'sign';
 
 function Workspace({ item, blob, doc }: WorkspaceProps) {
   const { pages } = doc.info;
@@ -191,16 +300,18 @@ function Workspace({ item, blob, doc }: WorkspaceProps) {
   // Known of some files at once; of a damaged one only when a write is turned down.
   const [readOnly, setReadOnly] = useState<string | undefined>(doc.info.readOnly);
   const [draft] = useState(() =>
-    wantedDraft<Draft>(item.id, blob, ({ state }) => state.first.length === count),
+    wantedDraft<Draft>(item.id, blob, (left) =>
+      left.kind === 'pages'
+        ? left.state.first.length === count
+        : left.kind !== 'markup' || left.marks.every((mark) => mark.page < count),
+    ),
   );
-  const [state, dispatch] = useReducer(
-    organiseReducer,
-    count,
-    (n) => draft?.state ?? initialPages(n),
+  const [state, dispatch] = useReducer(organiseReducer, count, (n) =>
+    draft?.kind === 'pages' ? draft.state : initialPages(n),
   );
-  const [added, setAdded] = useState<Added[]>(() => draft?.added ?? []);
-  // An arrangement brought back is shown where it was made.
-  const [mode, setMode] = useState<'view' | 'pages'>(draft ? 'pages' : 'view');
+  const [added, setAdded] = useState<Added[]>(() => (draft?.kind === 'pages' ? draft.added : []));
+  // What is brought back is shown where it was made.
+  const [mode, setMode] = useState<Mode>(draft?.kind ?? 'view');
   const [page, setPage] = useState(0);
   const [zoom, setZoom] = useState(1);
   const [finding, setFinding] = useState(false);
@@ -220,6 +331,9 @@ function Workspace({ item, blob, doc }: WorkspaceProps) {
   const wide = useWide();
   const viewer = useRef<ViewerHandle>(null);
   const arranging = mode === 'pages';
+  const marking = mode === 'markup';
+  const answering = mode === 'fill';
+  const keyboard = useKeyboardInset();
 
   const find = useFind(doc, finding ? query : '', () => viewer.current?.page() ?? 0);
 
@@ -229,6 +343,23 @@ function Workspace({ item, blob, doc }: WorkspaceProps) {
 
   // A live region speaks only when its text changes: the same words twice differ by a space.
   const say = (text: string) => setSaid((last) => (last === text ? `${text}\u00a0` : text));
+  const marks = useMarkup({
+    initial: draft?.kind === 'markup' ? draft.marks : undefined,
+    busy: saving,
+    say,
+    where: () => viewer.current?.centre(),
+    pages,
+    onChange: () => setProblem(''),
+  });
+  const filling = useFill({
+    blob,
+    has: doc.info.hasForm && !readOnly,
+    initial: draft?.kind === 'fill' ? draft.values : undefined,
+    busy: saving,
+    goTo: (page) => viewer.current?.goTo(page),
+    onRefused: (error) => void refused(error),
+    onChange: () => setProblem(''),
+  });
   const act = (action: OrganiseAction, done?: string) => {
     // What is being written is not changed under the write.
     if (saving) return;
@@ -246,13 +377,17 @@ function Workspace({ item, blob, doc }: WorkspaceProps) {
     blob,
     state,
     added,
+    marks: marks.state.marks,
+    values: filling.values,
     mode,
     here: false,
     saving: false,
-    delivered: undefined as Slot[] | undefined,
+    /** What the file last saved was made of. */
+    delivered: undefined as unknown,
   });
   useEffect(() => {
-    Object.assign(latest.current, { item, blob, state, added, mode });
+    const [made, values] = [marks.state.marks, filling.values];
+    Object.assign(latest.current, { item, blob, state, added, marks: made, values, mode });
   });
   // The other files' documents, opened when a page of theirs is first drawn.
   const opened = useRef(new Map<Blob, Promise<PdfDocument>>());
@@ -285,19 +420,29 @@ function Workspace({ item, blob, doc }: WorkspaceProps) {
     .map((slot) => slot.page)
     .sort((a, b) => a - b);
   const untouched = isUntouched(state);
+  const marked = marks.state.marks.length > 0;
 
-  // The stored file is not the arrangement until it is saved: while it is not, nothing
-  // but Save may hand the file on or make another of it.
-  const pending = !untouched && !readOnly;
+  // The stored file is not what is shown until that is saved: while it is not, nothing
+  // but Save may hand the file on or make another of it. Which place holds the changes.
+  const edits: Edits | undefined = readOnly
+    ? undefined
+    : !untouched
+      ? 'pages'
+      : marked
+        ? 'markup'
+        : filling.changed
+          ? 'fill'
+          : undefined;
   useEffect(() => {
-    setPending(item.id, pending ? SAVE_FIRST : undefined);
+    setPending(item.id, edits && PENDING[edits].menu);
     return () => setPending(item.id, undefined);
-  }, [item.id, pending]);
+  }, [item.id, edits]);
 
+  const unsaved = () => unsavedOf(latest.current);
   /** Edits that are left behind are kept for the session, and said to be. */
   const discard = () => {
-    const { item, blob, state, added } = latest.current;
-    void discardWithUndo(item, { state, added } satisfies Draft, blob);
+    const lost = unsaved();
+    if (lost) void discardWithUndo(latest.current.item, lost.draft, latest.current.blob);
   };
   const dropped = useRef(discard);
   useEffect(() => {
@@ -311,9 +456,9 @@ function Workspace({ item, blob, doc }: WorkspaceProps) {
       now.here = false;
       // Development mounts twice: only a screen that stays gone was left.
       queueMicrotask(() => {
-        const { state, delivered, saving } = now;
+        const lost = unsavedOf(now);
         // What was saved as it is now was not discarded; a save still running says how it ends.
-        if (now.here || saving || isUntouched(state) || delivered === state.pages) return;
+        if (now.here || now.saving || !lost || now.delivered === lost.of) return;
         dropped.current();
       });
     };
@@ -335,38 +480,35 @@ function Workspace({ item, blob, doc }: WorkspaceProps) {
       ? await assemble([blob], [{ source: 0, page: 0 }]).then(() => undefined, refusal)
       : refusal(error);
     if (!why) return false;
-    const { here, state, mode } = latest.current;
-    const changed = !isUntouched(state);
+    const { here, mode } = latest.current;
+    const changed = !!unsaved();
     if (changed) toast(DISCARDED[why]!);
-    else if (here && mode === 'pages') toast(VIEW_ONLY[why]!);
+    else if (here && mode !== 'view') toast(VIEW_ONLY[why]!);
     // At once, for whoever asks before the screen is drawn again.
-    latest.current.state = initialPages(count);
+    Object.assign(latest.current, { state: initialPages(count), marks: [], values: {} });
     if (!here) return true;
     setReadOnly(why);
     dispatch({ type: 'reset' });
+    marks.reset();
+    filling.reset();
     setProblem('');
     setMode('view');
     // A sheet of the pages goes with them; one of the file says for itself what went wrong.
-    setSheet((now) => (now.name === 'split' ? { seen: now.seen } : now));
-    if (changed || mode === 'pages') focusNext.current = 'Find';
+    setSheet((now) => (now.name === 'split' || now.name === 'sign' ? { seen: now.seen } : now));
+    if (changed || mode !== 'view') focusNext.current = 'Find';
     return true;
   }
 
-  async function save() {
-    if (saving || latest.current.saving || untouched || readOnly || !state.pages.length) return;
+  /** Writes a new file beside this one and goes to it. `of` is what it is made of. */
+  async function write(of: unknown, make: () => Promise<Blob>, name: string) {
+    if (saving || latest.current.saving || readOnly) return;
     latest.current.saving = true;
     setSaving(true);
     setProblem('');
-    const kept = state.pages;
     try {
-      const wanted = toAssemble(kept);
-      const made = await assemble(wanted.sources.map(blobOf), wanted.pages);
-      const name = (wanted.sources.some((source) => source > 0) ? mergedName : editedName)(
-        item.name,
-      );
-      const created = await savePdfBeside(item, made, name);
+      const created = await savePdfBeside(item, await make(), name);
       toast('Saved');
-      latest.current.delivered = kept;
+      latest.current.delivered = of;
       // Whoever left meanwhile stays where they went.
       if (!latest.current.here) return;
       // The result takes the place of the screen it was made on; Back still leads out of it.
@@ -380,6 +522,34 @@ function Workspace({ item, blob, doc }: WorkspaceProps) {
       latest.current.saving = false;
       if (latest.current.here) setSaving(false);
     }
+  }
+
+  function save() {
+    if (untouched || !state.pages.length) return;
+    const wanted = toAssemble(state.pages);
+    const name = wanted.sources.some((source) => source > 0) ? mergedName : editedName;
+    void write(
+      state.pages,
+      () => assemble(wanted.sources.map(blobOf), wanted.pages),
+      name(item.name),
+    );
+  }
+
+  function saveMarks() {
+    // Text still being typed is part of what is saved.
+    marks.commit();
+    const made = marks.current();
+    const wanted = toMarks(made);
+    if (!wanted.length) return;
+    // A form's fields are drawn over the page: a mark shows on them only once they are part of it.
+    const flatten = doc.info.hasForm;
+    void write(made, () => applyMarks(blob, wanted, { flatten }), markedName(item.name));
+  }
+
+  function saveAnswers() {
+    const { values } = filling;
+    if (!filling.changed) return;
+    void write(values, () => fillForm(blob, values), filledName(item.name));
   }
 
   useEffect(() => {
@@ -397,34 +567,64 @@ function Workspace({ item, blob, doc }: WorkspaceProps) {
     setQuery('');
     focusNext.current = 'Find';
   };
-  const enterPages = () => {
+  const enter = (place: Edits) => {
     closeFind();
-    setMode('pages');
-    say('Arranging pages');
-    focusNext.current = 'Pages';
+    setMode(place);
+    say(ENTERED[place]);
+    focusNext.current = PENDING[place].tool;
   };
-  const leavePages = () => {
+  const enterPages = () => enter('pages');
+  /** Back to reading. What was changed stays as it is, to be saved or come back to. */
+  const leave = () => {
+    if (mode === 'view') return;
+    // What is in hand is put down: text is kept as typed.
+    marks.choose();
     setMode('view');
     say('Viewing');
-    focusNext.current = 'Pages';
+    focusNext.current = PENDING[mode].tool;
   };
   const none = chosen.length === 0;
-  // Back and Escape close what is nearest: a sheet (its own), the search, the selection,
-  // then the arranging; only after that do they leave.
-  const back = arranging ? (none ? leavePages : () => act({ type: 'clear' })) : closeFind;
-  useDismissable(arranging, leavePages);
+  const deselect = () => marks.act({ type: 'select' });
+  // Back and Escape close what is nearest: a sheet (its own), the search; text being typed,
+  // the selection, the tool in hand, then the place itself; only after that do they leave.
+  const back = arranging
+    ? none
+      ? leave
+      : () => act({ type: 'clear' })
+    : marking
+      ? marks.editing
+        ? marks.commit
+        : marks.selected
+          ? deselect
+          : marks.tool
+            ? () => marks.choose()
+            : leave
+      : answering
+        ? leave
+        : closeFind;
+  useDismissable(mode !== 'view', leave);
   useDismissable(arranging && !none, () => act({ type: 'clear' }));
-  useDismissable(finding && !arranging, closeFind);
+  useDismissable(marking && !!marks.tool, () => marks.choose());
+  useDismissable(marking && !!marks.selected, deselect);
+  useDismissable(marking && !!marks.editing, marks.commit);
+  useDismissable(finding && mode === 'view', closeFind);
 
   const onKey = (event: globalThis.KeyboardEvent) => {
     if (document.querySelector('dialog[open]')) return;
-    const typing = (event.target as HTMLElement).matches?.('input, textarea');
-    if (typing) return;
-    if (event.key === 'Escape') back();
-    if (event.key.toLowerCase() === 'z' && (event.ctrlKey || event.metaKey) && arranging) {
-      event.preventDefault();
-      act({ type: 'undo' }, 'Undone');
+    const target = event.target as HTMLElement;
+    if (target.matches?.('input, textarea')) {
+      // Out of a field first; the next Escape leaves the form.
+      if (event.key === 'Escape' && target.matches('.pdf-field')) target.blur();
+      return;
     }
+    if (event.key === 'Escape') back();
+    const command = event.ctrlKey || event.metaKey;
+    const key = event.key.toLowerCase();
+    if (!command || (key !== 'z' && key !== 'y') || !(arranging || marking)) return;
+    event.preventDefault();
+    const redo = key === 'y' || event.shiftKey;
+    if (marking) marks.act({ type: redo ? 'redo' : 'undo' }, redo ? 'Redone' : 'Undone');
+    else if (!redo) act({ type: 'undo' }, 'Undone');
   };
   const keys = useRef(onKey);
   useEffect(() => {
@@ -436,6 +636,20 @@ function Workspace({ item, blob, doc }: WorkspaceProps) {
     return () => window.removeEventListener('keydown', listen);
   }, []);
 
+  // The field being typed in is kept in view above the keyboard, once the pages have
+  // settled into the room that is left.
+  useEffect(() => {
+    if (!keyboard) return;
+    const timer = setTimeout(() => {
+      const active = document.activeElement;
+      if (!(active instanceof HTMLElement) || !root.current?.contains(active)) return;
+      if (active.matches('.pdf-field, .pdf-mark-edit')) {
+        active.scrollIntoView({ block: 'center', inline: 'nearest' });
+      }
+    }, 80);
+    return () => clearTimeout(timer);
+  }, [keyboard]);
+
   const onFind = useCallback(() => {
     setMode('view');
     setFinding(true);
@@ -445,8 +659,42 @@ function Workspace({ item, blob, doc }: WorkspaceProps) {
     label: 'Pages',
     icon: LayoutGrid,
     pressed: arranging,
-    run: () => (arranging ? leavePages() : enterPages()),
+    run: () => (arranging ? leave() : enterPages()),
   };
+  const markTool: Tool = {
+    label: 'Mark up',
+    icon: PencilLine,
+    pressed: marking,
+    run: () => (marking ? leave() : enter('markup')),
+  };
+  const fillTool: Tool = {
+    label: 'Fill',
+    icon: TextCursorInput,
+    pressed: answering,
+    // Until the form is read, it is not known whether it can be filled in here.
+    off: filling.form === undefined,
+    run: () => (answering ? leave() : enter('fill')),
+  };
+  // A form that cannot be filled in here, or that has nothing to fill in, has no such tool.
+  const hasFill = doc.info.hasForm && (filling.form === undefined || filling.count > 0);
+  // Tools that make another file of this one. A phone keeps them behind one button.
+  const fileTools: Tool[] = [
+    { label: 'Compress', icon: Shrink, run: () => show('compress'), popup: true },
+    {
+      label: 'Resize pages',
+      word: 'Resize',
+      icon: MoveDiagonal,
+      run: () => show('resize'),
+      popup: true,
+    },
+    {
+      label: 'Save as images',
+      word: 'Images',
+      icon: Images,
+      run: () => show('images'),
+      popup: true,
+    },
+  ];
   const viewTools: Tool[] = [
     {
       label: 'Find',
@@ -456,26 +704,47 @@ function Workspace({ item, blob, doc }: WorkspaceProps) {
     },
     // A file that cannot be changed has no tools; one with unsaved changes has none
     // that would work on the file as it was.
-    ...(readOnly || !untouched
+    ...(readOnly || edits
       ? []
       : [
           pagesTool,
-          { label: 'Compress', icon: Shrink, run: () => show('compress'), popup: true },
-          {
-            label: 'Resize pages',
-            word: 'Resize',
-            icon: MoveDiagonal,
-            run: () => show('resize'),
-            popup: true,
-          },
-          {
-            label: 'Save as images',
-            word: 'Images',
-            icon: Images,
-            run: () => show('images'),
-            popup: true,
-          },
+          markTool,
+          ...(hasFill ? [fillTool] : []),
+          ...(wide
+            ? fileTools
+            : [{ label: 'More', icon: Ellipsis, run: () => show('more'), popup: true }]),
         ]),
+  ];
+  const pick = (tool: DrawTool, label: string, icon: LucideIcon): Tool => ({
+    label,
+    icon,
+    pressed: marks.tool === tool,
+    run: () => marks.choose(tool),
+    off: saving,
+  });
+  const markTools: Tool[] = [
+    markTool,
+    pick('text', 'Text', Type),
+    pick('draw', 'Draw', Pencil),
+    pick('highlight', 'Highlight', Highlighter),
+    pick('shape', 'Shape', Shapes),
+    { label: 'Image', icon: ImagePlus, run: () => void marks.addPicture(), off: saving },
+    { label: 'Sign', icon: Signature, run: () => show('sign'), popup: true, off: saving },
+  ];
+  const fillTools: Tool[] = [
+    fillTool,
+    {
+      label: 'Previous field',
+      icon: ArrowUp,
+      run: () => filling.go(filling.current, -1),
+      off: filling.at === 0,
+    },
+    {
+      label: 'Next field',
+      icon: ArrowDown,
+      run: () => filling.go(filling.current, 1),
+      off: filling.at === filling.count - 1,
+    },
   ];
   const pageTools: Tool[] = [
     pagesTool,
@@ -557,8 +826,44 @@ function Workspace({ item, blob, doc }: WorkspaceProps) {
     </div>
   );
   const ReadOnlyIcon = readOnly === 'protected' ? Lock : FileWarning;
+  // Text still being typed counts: Save takes it as it is.
+  const typed = marks.editing?.id === undefined && !!marks.editing?.text.trim();
+  const made = toMarks(marks.state.marks).length + (typed ? 1 : 0);
+  const markOptions = problem ? (
+    <ErrorText className="min-w-0 flex-1 px-2">{problem}</ErrorText>
+  ) : (
+    <MarkOptions
+      options={marks.options}
+      hint={made ? `${made} ${made === 1 ? 'mark' : 'marks'}` : 'No marks yet'}
+      busy={saving}
+      onColour={marks.setColour}
+      onWeight={marks.setWeight}
+      onShape={marks.setShape}
+      onDelete={() =>
+        marks.selected && marks.act({ type: 'remove', id: marks.selected.id }, 'Deleted')
+      }
+    />
+  );
+  const markSave = (
+    <Button className="shrink-0 px-4 md:px-5" disabled={!made} loading={saving} onClick={saveMarks}>
+      Save
+    </Button>
+  );
+  const markValue = { ...marks.markup, live: marking && !saving };
+  const fillValue = useMemo(
+    () => ({ ...filling.fill, live: answering && !saving }),
+    [filling.fill, answering, saving],
+  );
+  // What is not saved is still shown on the pages while they are only read.
+  const layer =
+    answering || filling.changed ? FillLayer : marking || marked ? MarkLayer : undefined;
   return (
-    <div ref={root} className="flex min-h-0 flex-1 flex-col">
+    <div
+      ref={root}
+      className="flex min-h-0 flex-1 flex-col"
+      // The bar and the pages stay above the keyboard while something is typed on a page.
+      style={{ paddingBottom: marking || answering ? keyboard : undefined }}
+    >
       {slot &&
         createPortal(
           arranging ? (
@@ -578,6 +883,23 @@ function Workspace({ item, blob, doc }: WorkspaceProps) {
                 aria-disabled={saving || !state.past.length || undefined}
                 className="aria-disabled:opacity-40"
                 onClick={() => act({ type: 'undo' }, 'Undone')}
+              />
+            </>
+          ) : marking ? (
+            <>
+              <IconButton
+                icon={Undo2}
+                label="Undo"
+                aria-disabled={saving || !marks.state.past.length || undefined}
+                className="aria-disabled:opacity-40"
+                onClick={() => marks.act({ type: 'undo' }, 'Undone')}
+              />
+              <IconButton
+                icon={Redo2}
+                label="Redo"
+                aria-disabled={saving || !marks.state.future.length || undefined}
+                className="aria-disabled:opacity-40"
+                onClick={() => marks.act({ type: 'redo' }, 'Redone')}
               />
             </>
           ) : (
@@ -616,6 +938,48 @@ function Workspace({ item, blob, doc }: WorkspaceProps) {
                 </Button>
               </div>
             </>
+          ) : marking ? (
+            <>
+              {!wide && (
+                <div className="flex min-h-11 items-center gap-2 px-2">
+                  {markOptions}
+                  {markSave}
+                </div>
+              )}
+              <div className={`${ROW} flex h-14 items-center gap-2 px-2`}>
+                <Toolbar label="Mark-up tools" tools={markTools} spread />
+                {wide && markOptions}
+                {wide && markSave}
+              </div>
+            </>
+          ) : answering ? (
+            <>
+              {!wide && problem && (
+                <div className="flex min-h-10 items-center px-4">
+                  <ErrorText>{problem}</ErrorText>
+                </div>
+              )}
+              <div className={`${ROW} flex h-14 items-center gap-2 px-2`}>
+                <Toolbar label="Form tools" tools={fillTools} />
+                {wide && problem ? (
+                  <ErrorText className="min-w-0 flex-1">{problem}</ErrorText>
+                ) : (
+                  <p className="min-w-0 flex-1 truncate px-1 text-sm text-text-2 tabular-nums">
+                    {filling.at >= 0
+                      ? `${filling.at + 1} of ${filling.count}`
+                      : `${filling.count} ${filling.count === 1 ? 'field' : 'fields'}`}
+                  </p>
+                )}
+                <Button
+                  className="shrink-0 px-4 md:px-5"
+                  disabled={!filling.changed}
+                  loading={saving}
+                  onClick={saveAnswers}
+                >
+                  Save
+                </Button>
+              </div>
+            </>
           ) : (
             <div className={`${ROW} flex h-14 items-center gap-2 px-2`}>
               <Toolbar label="PDF tools" tools={viewTools} named />
@@ -625,20 +989,20 @@ function Workspace({ item, blob, doc }: WorkspaceProps) {
                   <span className="truncate">{VIEW_ONLY[readOnly]}</span>
                 </p>
               ) : (
-                !untouched && (
+                edits && (
                   <>
                     <p className="flex min-w-0 flex-1 items-center gap-1.5 text-sm text-text-2">
                       <PencilLine size={16} className="shrink-0" aria-hidden />
-                      <span className="truncate">{UNSAVED}</span>
+                      <span className="truncate">{PENDING[edits].notice}</span>
                     </p>
-                    {/* Where they are saved, undone or reset. */}
+                    {/* Where they are saved or undone. */}
                     <Button
                       variant="secondary"
-                      data-tool="Pages"
+                      data-tool={PENDING[edits].tool}
                       className="shrink-0 px-4"
-                      onClick={enterPages}
+                      onClick={() => enter(edits)}
                     >
-                      Pages
+                      {PENDING[edits].tool}
                     </Button>
                   </>
                 )
@@ -682,19 +1046,31 @@ function Workspace({ item, blob, doc }: WorkspaceProps) {
         />
       )}
 
+      {mode === 'view' && !readOnly && filling.form === 'xfa' && (
+        <Strip>This kind of PDF form is not supported.</Strip>
+      )}
+      {marking && doc.info.hasForm && filling.form !== 'xfa' && (
+        <Strip>The saved copy's form can't be filled in.</Strip>
+      )}
+
       <div className={`min-h-0 flex-1 flex-col ${arranging ? 'hidden' : 'flex'}`}>
-        <Viewer
-          ref={viewer}
-          doc={doc}
-          name={item.name}
-          active={!arranging}
-          hits={finding ? find.pages : undefined}
-          current={finding ? find.current : null}
-          asked={find.asked}
-          onPage={setPage}
-          onZoom={setZoom}
-          onFind={onFind}
-        />
+        <MarkupContext value={markValue}>
+          <FillContext value={fillValue}>
+            <Viewer
+              ref={viewer}
+              doc={doc}
+              name={item.name}
+              active={!arranging}
+              hits={finding ? find.pages : undefined}
+              current={finding ? find.current : null}
+              asked={find.asked}
+              onPage={setPage}
+              onZoom={setZoom}
+              onFind={onFind}
+              layer={layer}
+            />
+          </FillContext>
+        </MarkupContext>
       </div>
       {arranging && (
         <Organiser
@@ -731,6 +1107,21 @@ function Workspace({ item, blob, doc }: WorkspaceProps) {
           </form>
         )}
       </Sheet>
+      <Sheet open={sheet.name === 'more'} onClose={hide} label="More tools">
+        {sheet.seen.more && (
+          <ActionList
+            actions={fileTools.map(({ label, icon, run }) => ({ label, icon, onClick: run }))}
+          />
+        )}
+      </Sheet>
+      {sheet.seen.sign && (
+        <SignSheet
+          key={sheet.seen.sign}
+          open={sheet.name === 'sign'}
+          onClose={hide}
+          onPlace={marks.addSignature}
+        />
+      )}
       {sheet.seen.compress && (
         <CompressSheet
           open={sheet.name === 'compress'}

@@ -1,10 +1,11 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { createRef } from 'react';
+import { createRef, type ComponentType } from 'react';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { useToast } from '../../ui/toast';
 import type { PdfDocument, PdfLink, TextItem } from './engine';
 import type { Found, Hit } from './find';
 import { layoutPages } from './layout';
+import type { LayerProps } from './PageView';
 import Viewer, { type ViewerHandle } from './Viewer';
 
 vi.mock('./measure', () => ({ naturalWidth: (text: string) => text.length / 2 }));
@@ -71,6 +72,7 @@ interface Looking {
   hits?: (Hit[] | undefined)[];
   current?: Found | null;
   asked?: number;
+  layer?: ComponentType<LayerProps>;
 }
 
 function show(doc: PdfDocument, looking: Looking = {}) {
@@ -258,5 +260,60 @@ describe('select all, and copy', () => {
     fireEvent.keyDown(scroller, { key: 'a', ctrlKey: true });
     copy();
     expect(useToast.getState().current?.message).toBe('Copied visible pages');
+  });
+});
+
+describe('what is laid over the pages', () => {
+  it('is given each page that is drawn, at the size it is shown', () => {
+    const Layer = vi.fn(({ page }: LayerProps) => <i data-over={page} />);
+    show(fakeDoc(40), { layer: Layer });
+    const over = [...document.querySelectorAll('[data-over]')];
+    // Only the pages that are drawn: a long file has no more of them for it.
+    expect(over.length).toBeGreaterThan(0);
+    expect(over.length).toBe(screen.getAllByRole('group', { name: /^Page \d+$/ }).length);
+    expect(Layer.mock.calls[0]![0]).toEqual({ page: 0, size: SIZE, view: FIT / SIZE.width });
+    expect(over[0]!.closest('[role="group"]')).toBe(screen.getByRole('group', { name: 'Page 1' }));
+  });
+
+  it('is told the middle of what is seen, as a place on a page', () => {
+    const { handle, layout } = show(fakeDoc(40));
+    const scale = FIT / SIZE.width;
+    const middle = (page: number, top: number) => ({
+      page,
+      x: expect.closeTo(SIZE.width / 2, 3),
+      y: expect.closeTo((top + VIEW.height / 2 - layout.tops[page]!) / scale, 3),
+    });
+    expect(handle.centre()).toEqual(middle(0, 0));
+    // A page is gone to with a little of the gap over it showing.
+    act(() => handle.goTo(24));
+    expect(handle.centre()).toEqual(middle(24, layout.tops[24]! - 6));
+  });
+});
+
+describe('two fingers', () => {
+  const finger = (clientX: number, clientY: number) => ({ clientX, clientY });
+
+  it('carry the pages with them, and one finger is left to the page', () => {
+    const { scroller } = show(fakeDoc(40));
+    const scrollBy = vi.fn();
+    scroller.scrollBy = scrollBy;
+
+    // One finger is the browser's own scroll, or the pen's: nothing is done with it here.
+    fireEvent.touchStart(scroller, { touches: [finger(100, 300)] });
+    expect(fireEvent.touchMove(scroller, { touches: [finger(100, 250)] })).toBe(true);
+    expect(scrollBy).not.toHaveBeenCalled();
+
+    fireEvent.touchStart(scroller, { touches: [finger(100, 300), finger(200, 300)] });
+    expect(fireEvent.touchMove(scroller, { touches: [finger(110, 260), finger(210, 260)] })).toBe(
+      false,
+    );
+    expect(scrollBy).toHaveBeenLastCalledWith(-10, 40);
+    fireEvent.touchMove(scroller, { touches: [finger(110, 230), finger(210, 230)] });
+    expect(scrollBy).toHaveBeenLastCalledWith(0, 30);
+
+    // One of them lifted: the other does not go on carrying.
+    fireEvent.touchEnd(scroller, { touches: [finger(110, 230)] });
+    fireEvent.touchMove(scroller, { touches: [finger(110, 100)] });
+    expect(scrollBy).toHaveBeenCalledTimes(2);
   });
 });

@@ -99,6 +99,21 @@ describe('choices with a stored value and a label', () => {
 });
 
 describe('fields', () => {
+  it('say what the file calls them for a reader, where it does', async () => {
+    const pdf = await form((doc) => {
+      const named = doc.getForm().createTextField('f1_01[0]');
+      named.addToPage(doc.getPage(0), at(300));
+      named.acroField.dict.set(PDFName.of('TU'), text('  First name  '));
+      doc.getForm().createTextField('plain').addToPage(doc.getPage(0), at(200));
+    });
+    const fields = await readForm(pdf);
+    expect(fields.map(({ name, label }) => [name, label])).toEqual([
+      ['f1_01[0]', 'First name'],
+      ['plain', undefined],
+    ]);
+    expect('label' in fields[1]).toBe(false);
+  });
+
   it('take the font size and colour that the form sets for all', async () => {
     const pdf = await form((doc) => {
       const field = doc.getForm().createTextField('t');

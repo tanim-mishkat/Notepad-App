@@ -6,6 +6,7 @@ import {
   useMemo,
   useRef,
   useState,
+  type ComponentType,
   type Ref,
 } from 'react';
 import { openExternal } from '../../platform/open';
@@ -23,7 +24,7 @@ import {
   type Anchor,
 } from './layout';
 import type { LinkTarget } from './links';
-import PageView, { type Box } from './PageView';
+import PageView, { type Box, type LayerProps } from './PageView';
 import { selectedText } from './textLayer';
 
 /** Space beside the pages. */
@@ -40,6 +41,8 @@ export interface ViewerHandle {
   resetZoom: () => void;
   /** The page being read, for whoever starts something from it. */
   page: () => number;
+  /** The middle of what is seen, as a place on its page, in points. */
+  centre: () => { page: number; x: number; y: number } | undefined;
 }
 
 interface Props {
@@ -54,6 +57,8 @@ interface Props {
   onPage: (page: number) => void;
   onZoom: (zoom: number) => void;
   onFind: () => void;
+  /** Laid over every page that is drawn. */
+  layer?: ComponentType<LayerProps>;
   ref: Ref<ViewerHandle>;
 }
 
@@ -79,6 +84,7 @@ export default function Viewer({
   onPage,
   onZoom,
   onFind,
+  layer,
   ref,
 }: Props) {
   const scroller = useRef<HTMLDivElement>(null);
@@ -188,6 +194,23 @@ export default function Viewer({
     return pageAt(layout, element.scrollTop + view.height / 3);
   }, []);
 
+  const centre = useCallback(() => {
+    const element = scroller.current;
+    const { layout, left, width, view } = now.current;
+    if (!element || !layout.tops.length) return undefined;
+    const y = element.scrollTop + view.height / 2;
+    // Between two pages, the one whose middle is nearer.
+    const page = pageAt(layout, y);
+    const size = pages[page]!;
+    const scale = width / size.width;
+    const within = (value: number, most: number) => Math.max(0, Math.min(most, value));
+    return {
+      page,
+      x: within((element.scrollLeft + view.width / 2 - left) / scale, size.width),
+      y: within((y - layout.tops[page]!) / scale, size.height),
+    };
+  }, [pages]);
+
   useImperativeHandle(
     ref,
     () => ({
@@ -195,8 +218,9 @@ export default function Viewer({
       zoomBy: (by) => zoomAt(zoomStep(now.current.zoom, by)),
       resetZoom: () => zoomAt(1),
       page: pageNow,
+      centre,
     }),
-    [goTo, zoomAt, pageNow],
+    [goTo, zoomAt, pageNow, centre],
   );
 
   // Scrolling is followed once a frame.
@@ -227,16 +251,23 @@ export default function Viewer({
       const rect = element.getBoundingClientRect();
       return [x - rect.left, y - rect.top] as const;
     };
-    let pinch: { distance: number; zoom: number } | null = null;
+    let pinch: { distance: number; zoom: number; x: number; y: number } | null = null;
+    const middle = (a: Touch, b: Touch) =>
+      point((a.clientX + b.clientX) / 2, (a.clientY + b.clientY) / 2);
     const onTouchStart = (event: TouchEvent) => {
       if (event.touches.length !== 2) return void (pinch = null);
-      pinch = { distance: distance(event.touches[0]!, event.touches[1]!), zoom: now.current.zoom };
+      const [a, b] = [event.touches[0]!, event.touches[1]!];
+      const [x, y] = middle(a, b);
+      pinch = { distance: distance(a, b), zoom: now.current.zoom, x, y };
     };
     const onTouchMove = (event: TouchEvent) => {
       if (!pinch || event.touches.length !== 2) return;
       event.preventDefault();
       const [a, b] = [event.touches[0]!, event.touches[1]!];
-      const [x, y] = point((a.clientX + b.clientX) / 2, (a.clientY + b.clientY) / 2);
+      const [x, y] = middle(a, b);
+      // Two fingers carry the pages with them as well: under a pen, one finger cannot.
+      element.scrollBy(pinch.x - x, pinch.y - y);
+      [pinch.x, pinch.y] = [x, y];
       zoomAt((pinch.zoom * distance(a, b)) / (pinch.distance || 1), x, y);
     };
     const onTouchEnd = (event: TouchEvent) => {
@@ -428,6 +459,7 @@ export default function Viewer({
                 asked={current?.page === page ? asked : undefined}
                 onReveal={onReveal}
                 onLink={onLink}
+                Layer={layer}
               />
             );
           })}

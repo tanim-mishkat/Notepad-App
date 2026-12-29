@@ -17,6 +17,7 @@ import {
   PDFRawStream,
   PDFRef,
   PDFStream,
+  PDFString,
   PDFTextField,
   clip,
   concatTransformationMatrix,
@@ -162,9 +163,14 @@ export async function readForm(pdf: Blob): Promise<FormField[]> {
     const text = field instanceof PDFTextField ? field : undefined;
     const multiple = isChoice(field) && field.isMultiselect();
     const maxLength = text?.getMaxLength();
+    // What the file itself calls the field for whoever reads it: its tooltip.
+    const tip = field.acroField.dict.lookup(name('TU'));
+    const label =
+      tip instanceof PDFString || tip instanceof PDFHexString ? tip.decodeText().trim() : '';
     return [
       {
         name: field.getName(),
+        ...(label && { label }),
         kind,
         value: valueOf(field),
         options,

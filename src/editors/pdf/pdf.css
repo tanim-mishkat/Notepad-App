@@ -91,6 +91,235 @@
   outline-offset: -2px;
 }
 
+/* Marks laid over a page before they are written into it. Their colours are ink: the file's,
+   not the theme's; what takes hold of them is the kind's. */
+.pdf-marks:not([data-live]) {
+  pointer-events: none;
+}
+
+/* One finger draws; two still zoom and scroll, which the scroller sees to itself. */
+.pdf-marks[data-tool='draw'],
+.pdf-marks[data-tool='highlight'],
+.pdf-marks[data-tool='shape'] {
+  touch-action: none;
+  cursor: crosshair;
+}
+
+.pdf-marks[data-tool='text'] {
+  cursor: text;
+}
+
+.pdf-mark {
+  position: absolute;
+  cursor: pointer;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+/* A pen goes over what is there, and does not pick it up. */
+.pdf-marks[data-tool]:not([data-tool='text']) .pdf-mark,
+.pdf-mark[aria-hidden] {
+  pointer-events: none;
+}
+
+/* A thin line is still easy to touch. */
+.pdf-mark[data-mark]::before {
+  content: '';
+  position: absolute;
+  inset: calc(-8px * var(--k, 1));
+}
+
+.pdf-mark svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+}
+
+.pdf-mark img {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.pdf-mark[aria-pressed='true'],
+.pdf-mark:focus-visible {
+  outline: calc(1.5px * var(--k, 1)) solid var(--accent);
+  outline-offset: calc(3px * var(--k, 1));
+}
+
+/* Dragged, not scrolled past. */
+.pdf-mark[aria-pressed='true'] {
+  cursor: move;
+  touch-action: none;
+}
+
+.pdf-mark-text {
+  transform-origin: 0 0;
+  width: max-content;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-family: Helvetica, Arial, 'Liberation Sans', sans-serif;
+}
+
+/* On paper the ring is the kind's: the theme's own would be white on white in the dark. */
+.pdf-marks textarea.pdf-mark-edit,
+.pdf-marks textarea.pdf-mark-edit:focus-visible {
+  outline: calc(1.5px * var(--k, 1)) dashed var(--accent);
+  outline-offset: calc(3px * var(--k, 1));
+}
+
+textarea.pdf-mark-edit {
+  display: block;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  resize: none;
+  overflow: hidden;
+  cursor: text;
+  caret-color: var(--accent);
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+textarea.pdf-mark-edit::placeholder {
+  color: color-mix(in srgb, var(--paper-ink) 60%, var(--paper));
+}
+
+/* As large as a finger needs; the dot in it is what is seen. */
+.pdf-handle {
+  position: absolute;
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  margin: -16px;
+  touch-action: none;
+  cursor: nwse-resize;
+}
+
+.pdf-handle[data-handle='ne'],
+.pdf-handle[data-handle='sw'] {
+  cursor: nesw-resize;
+}
+
+.pdf-handle[data-handle='start'],
+.pdf-handle[data-handle='end'] {
+  cursor: move;
+}
+
+.pdf-handle::after {
+  content: '';
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: var(--paper);
+  box-shadow: 0 0 0 1.5px var(--accent);
+}
+
+/* A form's fields as real controls over the page: paper, with the kind's tint to say
+   where an answer goes. */
+.pdf-fields {
+  color-scheme: light;
+}
+
+.pdf-fields:not([data-live]) {
+  pointer-events: none;
+}
+
+.pdf-field {
+  position: absolute;
+  transform-origin: 0 0;
+  margin: 0;
+  padding: 0 calc(2px * var(--k, 1));
+  border: 0;
+  border-radius: 0;
+  background: color-mix(in srgb, var(--accent) 12%, var(--paper));
+  color: var(--paper-ink);
+  font-family: Helvetica, Arial, 'Liberation Sans', sans-serif;
+  line-height: 1.2;
+  accent-color: var(--accent);
+  box-shadow: inset 0 0 0 calc(1px * var(--k, 1))
+    color-mix(in srgb, var(--accent) 45%, var(--paper));
+}
+
+textarea.pdf-field {
+  padding-block: calc(2px * var(--k, 1));
+  resize: none;
+}
+
+.pdf-fields .pdf-field:focus-visible {
+  outline: calc(2px * var(--k, 1)) solid var(--accent);
+  outline-offset: calc(1px * var(--k, 1));
+}
+
+/* Answers that are only shown stay as readable as the page. */
+.pdf-field:disabled {
+  opacity: 1;
+}
+
+/* What the file locks is left as the page draws it, and still said to be there. */
+.pdf-field[data-locked] {
+  opacity: 0;
+}
+
+/* Where a signature is drawn: paper, in either theme. */
+.pdf-sign {
+  position: relative;
+  display: grid;
+  place-items: center;
+  height: 10rem;
+  overflow: hidden;
+  border-radius: 0.75rem;
+  background: var(--paper);
+  box-shadow: inset 0 0 0 1px var(--line);
+}
+
+.pdf-sign[data-pad] {
+  touch-action: none;
+  cursor: crosshair;
+}
+
+/* The line that is signed on. */
+.pdf-sign[data-pad]::before {
+  content: '';
+  position: absolute;
+  inset: auto 1.5rem 2.5rem;
+  height: 1px;
+  background: color-mix(in srgb, var(--paper-ink) 30%, var(--paper));
+}
+
+.pdf-sign svg {
+  width: 100%;
+  height: 100%;
+  padding: 1rem;
+  overflow: visible;
+}
+
+.pdf-sign[data-pad] svg {
+  position: absolute;
+  inset: 0;
+  padding: 0;
+}
+
+.pdf-sign path {
+  fill: none;
+  stroke: var(--paper-ink);
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.pdf-sign p {
+  position: absolute;
+  inset: auto 0 0.75rem;
+  text-align: center;
+  font-size: 0.875rem;
+  color: color-mix(in srgb, var(--paper-ink) 60%, var(--paper));
+  pointer-events: none;
+}
+
 /* A page thumbnail in the organiser. */
 .pdf-tile {
   position: absolute;

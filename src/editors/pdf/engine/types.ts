@@ -142,6 +142,8 @@ export interface FormWidget {
 
 export interface FormField {
   name: string;
+  /** What the file calls the field for a reader, where it says: its tooltip. */
+  label?: string;
   kind: 'text' | 'checkbox' | 'radio' | 'choice';
   /** A choice's export value; a list of them where `multiple`. */
   value: string | boolean | string[];

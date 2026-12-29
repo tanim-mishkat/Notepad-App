@@ -1,4 +1,4 @@
-import { memo, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useEffect, useMemo, useRef, useState, type ComponentType } from 'react';
 import Button from '../../ui/Button';
 import ErrorText from '../../ui/ErrorText';
 import type { PdfDocument, PdfLink, Size, TextItem } from './engine';
@@ -13,6 +13,15 @@ const TEXT_SCALE = 4;
 const REST_MS = 70;
 /** The most pixels one page is drawn with: beyond it, a zoomed page is softer, not missing. */
 const MAX_PIXELS = 12_000_000;
+
+/** What is laid over a page by whoever works on it. */
+export interface LayerProps {
+  page: number;
+  /** As displayed, in points. */
+  size: Size;
+  /** Pixels to a point, as the page is on screen now. */
+  view: number;
+}
 
 interface Props {
   doc: PdfDocument;
@@ -34,6 +43,8 @@ interface Props {
   /** Says where a match of this page is, in its own pixels, for it to be brought into view. */
   onReveal: (page: number, hit: number, box: Box) => void;
   onLink: (target: LinkTarget) => void;
+  /** Marks or fields, over the page and its text. */
+  Layer?: ComponentType<LayerProps>;
 }
 
 export interface Box {
@@ -62,6 +73,7 @@ function PageView({
   asked,
   onReveal,
   onLink,
+  Layer,
 }: Props) {
   const holder = useRef<HTMLDivElement>(null);
   const layer = useRef<HTMLDivElement>(null);
@@ -237,6 +249,7 @@ function PageView({
           />
         ))}
       </div>
+      {Layer && <Layer page={page} size={size} view={view} />}
     </div>
   );
 }
