@@ -26,6 +26,57 @@ const IMAGE_CONVERTERS: Converter[] = IMAGE_SOURCES.flatMap((from) =>
   })),
 );
 
+const SHEET_SOURCES = ['xlsx', 'xls', 'ods', 'csv', 'tsv'];
+/** In menu order. */
+const SHEET_TARGETS = [
+  'pdf',
+  'xlsx',
+  'csv',
+  'ods',
+  'xls',
+  'tsv',
+  'json',
+  'html',
+  'md',
+  'txt',
+] as const;
+
+const sheetLoader = (from: Format, to: (typeof SHEET_TARGETS)[number]): Converter['load'] => {
+  if (to === 'pdf')
+    return async () => ({ default: (await import('./sheetToPdf')).sheetToPdf(from) });
+  if (to === 'md')
+    return async () => ({ default: (await import('./sheetToText')).sheetToMd(from) });
+  if (to === 'txt') {
+    return async () => ({ default: (await import('./sheetToText')).sheetToTxt(from) });
+  }
+  return async () => ({ default: (await import('./sheetConvert')).sheetTo(from, to) });
+};
+
+/** Every spreadsheet into every other spreadsheet and text format. */
+const SHEET_CONVERTERS: Converter[] = SHEET_SOURCES.flatMap((from) =>
+  SHEET_TARGETS.filter((to) => to !== from).map((to) => ({
+    from,
+    to,
+    load: sheetLoader(from, to),
+  })),
+);
+
+/** Conversions done one after the other. */
+const chain =
+  (...steps: Converter['load'][]): Converter['load'] =>
+  async () => {
+    const runs = await Promise.all(steps.map(async (load) => (await load()).default));
+    return {
+      default: async (input, name) => {
+        let blob = input;
+        for (const run of runs) blob = await run(blob, name);
+        return blob;
+      },
+    };
+  };
+
+const docxVia = (load: Converter['load']) => chain(() => import('./docxToMd'), load);
+
 // Add a format here: one line, one lazy module in this folder.
 const CONVERTERS: Converter[] = [
   { from: 'md', to: 'pdf', load: () => import('./mdToPdf') },
@@ -35,7 +86,11 @@ const CONVERTERS: Converter[] = [
   { from: 'md', to: 'html', load: () => import('./mdToHtml') },
   { from: 'txt', to: 'md', load: () => import('./txtToMd') },
   { from: 'html', to: 'md', load: () => import('./htmlToMd') },
+  { from: 'docx', to: 'pdf', load: docxVia(() => import('./mdToPdf')) },
   { from: 'docx', to: 'md', load: () => import('./docxToMd') },
+  { from: 'docx', to: 'html', load: docxVia(() => import('./mdToHtml')) },
+  { from: 'docx', to: 'txt', load: docxVia(() => import('./mdToTxt')) },
+  ...SHEET_CONVERTERS,
   ...IMAGE_CONVERTERS,
 ];
 
@@ -46,7 +101,11 @@ const LABELS: Record<Format, string> = {
   pdf: 'PDF',
   docx: 'Word',
   xlsx: 'Excel',
+  xls: 'Excel 97–2003',
+  ods: 'OpenDocument',
   csv: 'CSV',
+  tsv: 'TSV',
+  json: 'JSON',
   jpg: 'JPEG',
   webp: 'WebP',
 };

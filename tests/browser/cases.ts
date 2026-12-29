@@ -1,4 +1,5 @@
 // What the unit tests cannot see: real decoders, canvases, encoders and workers.
+import { sheetToPdf } from '../../src/convert/sheetToPdf';
 import {
   outputSize,
   probe,
@@ -8,6 +9,7 @@ import {
   type OutFormat,
   type Output,
 } from '../../src/editors/image/engine';
+import * as sheets from '../../src/editors/sheet/engine';
 import {
   blocks,
   canvasOf,
@@ -444,7 +446,55 @@ const CASES: Record<string, Case> = {
       HTMLCanvasElement.prototype.getContext = real;
     }
   },
+
+  async 'spreadsheet files'(check) {
+    const book = sheets.pasteCells(sheets.emptyWorkbook(), 0, { row: 0, col: 0 }, [
+      ['ünï 中文', '2', '2026-12-29', '=B1*21'],
+    ]);
+    await onThisPath(async () => {
+      for (const format of ['xlsx', 'xls', 'ods', 'csv'] as const) {
+        const back = await sheets.read(await sheets.write(book, format), `a.${format}`);
+        const shown = [0, 1, 2, 3].map((col) =>
+          sheets.display(sheets.getCell(back.sheets[0]!, 0, col), back),
+        );
+        check(shown.join() === 'ünï 中文,2,2026-12-29,42', `${format}: ${shown.join()}`);
+      }
+      const refused = await sheets
+        .read(new Blob(['not a workbook']), 'a.xlsx')
+        .catch((error: unknown) => error);
+      check(refused instanceof sheets.SheetError && refused.code === 'unreadable', 'typed error');
+      const controller = new AbortController();
+      const reading = sheets.read(new Blob(['a,b']), 'a.csv', controller.signal);
+      controller.abort();
+      const aborted = await reading.catch((error: Error) => error.name);
+      check(aborted === 'AbortError', 'abort');
+    });
+  },
+
+  async 'spreadsheet to PDF'(check) {
+    const book = sheets.pasteCells(sheets.emptyWorkbook(), 0, { row: 0, col: 0 }, [
+      ['مرحبا بالعالم', 'বাংলা লেখা', '中文内容', 'Latin'],
+    ]);
+    await onThisPath(async () => {
+      const file = await sheets.write(book, 'xlsx');
+      const pdf = await (await sheetToPdf('xlsx')(file, 'a')).text();
+      check(pdf.startsWith('%PDF-'), 'a PDF');
+      const images = pdf.match(/\/Subtype \/Image/g)?.length ?? 0;
+      check(images >= 3, `${images} drawn lines`);
+    });
+  },
 };
+
+/** The spreadsheet worker needs no canvas, so the main-thread path takes its `Worker` away. */
+async function onThisPath(run: () => Promise<void>) {
+  const real = window.Worker;
+  if (path === 'main') Object.assign(window, { Worker: undefined });
+  try {
+    await run();
+  } finally {
+    window.Worker = real;
+  }
+}
 
 async function run(name: string): Promise<Report> {
   const report: Report = { checks: 0, failures: [], notes: [] };

@@ -62,7 +62,7 @@ function runs(spans: Span[]): Node[] {
 }
 
 /** A paragraph, heading or cell: real text, or a stack of line images. */
-function textNode(source: Span[], style: Omit<LineBlock, 'text'>, draw: Draw): Node {
+export function textNode(source: Span[], style: Omit<LineBlock, 'text'>, draw: Draw): Node {
   const spans = source.map((span) => ({ ...span, text: expandTabs(span.text) }));
   if (!needsRenderedPages(spans.map((span) => span.text).join(''))) return { text: runs(spans) };
   // A picture has one link at most, so two different ones are left as written addresses.
