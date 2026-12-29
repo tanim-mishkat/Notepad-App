@@ -75,9 +75,9 @@ function arrange(pages: Slot[], action: OrganiseAction): Slot[] {
       const taken = new Set(action.keys);
       const at = pages.flatMap((slot, i) => (taken.has(slot.key) ? [i] : []));
       if (!at.length) return pages;
-      // As one block, one place past its nearer end.
-      const to = action.by < 0 ? at[0]! - 1 : at.at(-1)! + 2;
-      return to < 0 || to > pages.length ? pages : moved(pages, action.keys, to);
+      // As one block, one place past its nearer end; at the end itself, only gathered there.
+      const to = action.by < 0 ? Math.max(0, at[0]! - 1) : Math.min(pages.length, at.at(-1)! + 2);
+      return moved(pages, action.keys, to);
     }
     case 'rotate': {
       const taken = new Set(action.keys);

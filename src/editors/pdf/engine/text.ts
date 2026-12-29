@@ -123,16 +123,6 @@ function kindOf(text: string): Kind {
   return /\p{N}/u.test(text) ? 'number' : 'neutral';
 }
 
-/** Which way the line as a whole reads: by its letters, not counting addresses. */
-function isRightToLeft(visual: Placed[]) {
-  const text = visual.map((part) => part.item.text).join('');
-  const letters = text.replace(/(?:https?:\/\/|www\.)\S+|\S+@\S+/g, '').match(/\p{L}/gu) ?? [];
-  const rtl = letters.filter((c) => RTL_LETTER.test(c)).length;
-  // At both ends is a sure sign, however long the names between.
-  const ends = [letters[0], letters.at(-1)];
-  return rtl * 2 > letters.length || (rtl > 0 && ends.every((c) => RTL_LETTER.test(c!)));
-}
-
 /** The runs of a line from the left, with the spaces the file leaves as gaps. */
 function fromLeft(line: Line): Placed[] {
   const visual: Placed[] = [];
@@ -151,6 +141,34 @@ function fromLeft(line: Line): Placed[] {
   return visual;
 }
 
+/** The letters of a line written from each side. Addresses say nothing about its direction. */
+function letters(line: Line) {
+  const text = fromLeft(line)
+    .map((part) => part.item.text)
+    .join('')
+    .replace(/(?:https?:\/\/|www\.)\S+|\S+@\S+/g, '');
+  const all = text.match(/\p{L}/gu) ?? [];
+  const rtl = all.filter((c) => RTL_LETTER.test(c)).length;
+  return { rtl, ltr: all.length - rtl };
+}
+
+/** Which way a page reads, 1 from the right: by most of its letters. */
+function pageDirection(lines: Line[]) {
+  let balance = 0;
+  for (const line of lines) {
+    const { rtl, ltr } = letters(line);
+    balance += rtl - ltr;
+  }
+  return balance > 0 ? 1 : 0;
+}
+
+/** A line reads as its page does, unless it has no letter of the page's script at all. */
+function lineDirection(line: Line, page: number) {
+  const { rtl, ltr } = letters(line);
+  const [own, other] = page ? [rtl, ltr] : [ltr, rtl];
+  return !own && other ? 1 - page : page;
+}
+
 interface Run {
   part: Placed;
   /** As in the bidirectional algorithm: odd reads from the right. */
@@ -163,8 +181,7 @@ interface Run {
  * This undoes the reordering of the Unicode bidirectional algorithm, run by run: right-to-
  * left text is level 1, and what reads from the left inside it (numbers, Latin words) 2.
  */
-function readingOrder(visual: Placed[], arabic: boolean) {
-  const base = isRightToLeft(visual) ? 1 : 0;
+function readingOrder(visual: Placed[], base: number, arabic: boolean) {
   const kinds = visual.map((part) => kindOf(part.item.text));
   // The nearest run not of the kinds to skip, to one side.
   const beside = (from: number, step: number, skip: Kind[]) => {
@@ -205,7 +222,7 @@ function readingOrder(visual: Placed[], arabic: boolean) {
       from = to;
     }
   }
-  return { base, runs };
+  return runs;
 }
 
 const BRACKETS = '()[]{}<>«»‹›';
@@ -239,14 +256,17 @@ const isArabic = ({ parts }: Line) =>
  */
 export function inReadingOrder(items: TextItem[]): TextItem[] {
   const ordered: TextItem[] = [];
-  for (const line of toLines(items)) {
+  const lines = toLines(items);
+  const page = pageDirection(lines);
+  for (const line of lines) {
     if (!readsFromRight(line)) {
       for (const part of line.parts) ordered.push(part.item);
       continue;
     }
     const arabic = isArabic(line);
     const visual = fromLeft(line);
-    const { base, runs } = readingOrder(visual, arabic);
+    const base = lineDirection(line, page);
+    const runs = readingOrder(visual, base, arabic);
     const kept = runs.filter((run) => !run.part.added);
     const ends = line.parts.some((part) => part.item.endOfLine);
     kept.forEach((run, i) => {
@@ -257,10 +277,10 @@ export function inReadingOrder(items: TextItem[]): TextItem[] {
   return ordered;
 }
 
-function lineText(line: Line): string {
+function lineText(line: Line, page: number): string {
   const visual = fromLeft(line);
   const parts = readsFromRight(line)
-    ? readingOrder(visual, isArabic(line)).runs.map((run) => run.part)
+    ? readingOrder(visual, lineDirection(line, page), isArabic(line)).map((run) => run.part)
     : visual;
   return parts
     .map((part) => part.item.text)
@@ -285,6 +305,7 @@ function sideBySide(lines: Line[]) {
 export function toPlainText(items: TextItem[]): string {
   const lines = toLines(items.filter((item) => item.text.trim()));
   if (!sideBySide(lines)) lines.sort((a, b) => a.angle - b.angle || a.base - b.base);
+  const page = pageDirection(lines);
 
   // The usual line pitch, as a share of the font size.
   const pitches = lines
@@ -297,7 +318,7 @@ export function toPlainText(items: TextItem[]): string {
   let text = '';
   let previous: Line | undefined;
   for (const line of lines) {
-    const next = lineText(line);
+    const next = lineText(line, page);
     if (previous) {
       const pitch = (line.base - previous.base) / previous.size;
       const apart =

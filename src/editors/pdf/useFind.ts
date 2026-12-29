@@ -25,6 +25,8 @@ export function useFind(doc: PdfDocument, query: string, pageNow: () => number) 
   const folded = fold(query).trim();
   const [results, setResults] = useState<Results>(NONE);
   const [picked, setPicked] = useState<(Found & { query: string }) | null>(null);
+  // Counts the times a match was asked for: the same one again is still brought into view.
+  const [asked, setAsked] = useState(0);
   // Each page's text as it is matched, read once for as long as the document is open.
   const texts = useRef(new Map<number, string>());
   const fromPage = useRef(pageNow);
@@ -79,16 +81,17 @@ export function useFind(doc: PdfDocument, query: string, pageNow: () => number) 
   const current = found[index] ?? null;
   const go = (by: 1 | -1) => {
     const next = found[step(index, found.length, by)];
-    if (next) setPicked({ ...next, query: folded });
+    if (!next) return;
+    setPicked({ ...next, query: folded });
+    setAsked((count) => count + 1);
   };
 
   return {
-    /** Something is being looked for. */
-    active: !!folded,
     pages,
     count: found.length,
     index,
     current,
+    asked,
     scanning: !!folded && !(mine && results.done),
     next: () => go(1),
     previous: () => go(-1),

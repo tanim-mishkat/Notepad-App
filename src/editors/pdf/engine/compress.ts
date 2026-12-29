@@ -1,7 +1,7 @@
 import { PDFArray, PDFDict, PDFDocument, PDFName, PDFNumber, PDFRawStream } from '@cantoo/pdf-lib';
+import { readJpeg } from '../../image/engine/jpeg';
 import { createSurface, release, toBlob, type Surface } from '../../image/engine/render';
 import { displayedSize } from './geometry';
-import { readJpeg } from './jpeg';
 import { closeRaw, getPage, isEncrypted, openRaw } from './pdfjs';
 import { breathe } from './queue';
 import { renderSurface } from './render';

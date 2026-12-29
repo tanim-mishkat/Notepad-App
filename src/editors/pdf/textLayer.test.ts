@@ -113,7 +113,7 @@ describe('selectedText', () => {
     });
     layerItems.set(layer, items);
     document.body.append(root);
-    return { root, text: (i: number) => layer.children[i]!.firstChild! };
+    return { root, layer, text: (i: number) => layer.children[i]!.firstChild! };
   }
 
   function select(from: Node, start: number, to: Node, end: number) {
@@ -136,6 +136,23 @@ describe('selectedText', () => {
     expect(selectedText(root, select(text(0), 2, text(2), 2))).toBe('llo there\nag');
     expect(selectedText(root, select(text(1), 1, text(1), 4))).toBe('her');
     expect(selectedText(root, select(text(1), 1, text(1), 1))).toBe('');
+  });
+
+  it('takes nothing of a run the selection only reaches the start of', () => {
+    const { root, layer, text } = layerOf([
+      item({ text: 'First line', x: 0, y: 0, width: 60, endOfLine: true }),
+      item({ text: 'Second line', x: 0, y: 14, width: 66, endOfLine: true }),
+      item({ text: 'Third', x: 0, y: 28, width: 30 }),
+    ]);
+    // A triple click on a line ends at the start of the next, in one of three ways.
+    expect(selectedText(root, select(text(0), 0, text(1), 0))).toBe('First line');
+    expect(selectedText(root, select(text(0), 0, layer.children[1]!, 0))).toBe('First line');
+    expect(selectedText(root, select(text(0), 0, layer, 1))).toBe('First line');
+    // And begins at the end of the one before.
+    expect(selectedText(root, select(text(0), 10, text(1), 11))).toBe('Second line');
+    expect(selectedText(root, select(layer, 1, layer, 2))).toBe('Second line');
+    // Everything in the layer.
+    expect(selectedText(root, select(layer, 0, layer, 3))).toBe('First line\nSecond line\nThird');
   });
 
   it('reads a right-to-left line in its own order, the first run the rightmost', () => {

@@ -18,3 +18,11 @@ export async function readBlob(item: Item): Promise<Blob> {
     throw new Unavailable(fetchProblem(error));
   }
 }
+
+const blobIds = new WeakMap<Blob, number>();
+let lastBlobId = 0;
+/** Tells one file's bytes from another's, as a key for what belongs to one of them. */
+export function blobId(blob: Blob) {
+  if (!blobIds.has(blob)) blobIds.set(blob, ++lastBlobId);
+  return blobIds.get(blob)!;
+}

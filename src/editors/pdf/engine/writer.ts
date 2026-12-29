@@ -18,16 +18,29 @@ import {
   type PDFPage,
 } from '@cantoo/pdf-lib';
 import { displayedSize, normalizeRotation, type Matrix, type PageGeometry } from './geometry';
-import { closeRaw, getPage, isEncrypted, openRaw } from './pdfjs';
+import { closeRaw, isEncrypted, openRaw, viewerPages } from './pdfjs';
 import { breathe } from './queue';
 import { MAX_WRITE_BYTES, PdfError, readBytes, readOnlyReason, toPdfError } from './types';
 
 const latin1 = new TextDecoder('latin1');
 
+/** How far from the end `%%EOF` is looked for: more than any tool appends after it. */
+const END_REACH = 8 * 2 ** 20;
+
 /** Where the last `%%EOF` begins, or -1. */
-function lastEnd(bytes: Uint8Array) {
-  for (let at = bytes.lastIndexOf(0x25); at > 0; at = bytes.lastIndexOf(0x25, at - 1)) {
-    if (latin1.decode(bytes.subarray(at - 1, at + 4)) === '%%EOF') return at - 1;
+export function lastEnd(bytes: Uint8Array) {
+  const from = Math.max(0, bytes.length - END_REACH);
+  // Byte by byte: a file of near misses must cost no more than any other.
+  for (let at = bytes.length - 5; at >= from; at--) {
+    if (
+      bytes[at] === 0x25 &&
+      bytes[at + 1] === 0x25 &&
+      bytes[at + 2] === 0x45 &&
+      bytes[at + 3] === 0x4f &&
+      bytes[at + 4] === 0x46
+    ) {
+      return at;
+    }
   }
   return -1;
 }
@@ -44,14 +57,21 @@ function offsetsHold(bytes: Uint8Array, end: number) {
   );
 }
 
+/** A page of its own for one that the tree lists again, sharing what it draws. */
+function copyPage(context: PDFDocument['context'], page: PDFDict) {
+  const copy = PDFPageLeaf.fromMapWithContext(new Map(page.entries()), context);
+  const annots = copy.lookup(PDFName.of('Annots'));
+  if (annots instanceof PDFArray) copy.set(PDFName.of('Annots'), annots.clone());
+  return context.register(copy);
+}
+
 /**
  * Gives page tree nodes that lack their `/Type`, or count their pages wrongly, what they
- * should have. True if anything had to be.
+ * should have, and a page listed twice a second object, as the viewer shows two.
  */
-function repairTree(doc: PDFDocument): boolean {
+function repairTree(doc: PDFDocument) {
   const { context } = doc;
   const seen = new Set<PDFDict>();
-  let repaired = false;
   const walk = (ref: unknown, depth: number): number => {
     const node = ref instanceof PDFRef ? context.lookup(ref) : ref;
     if (!(node instanceof PDFDict) || seen.has(node) || depth > 100) {
@@ -66,36 +86,35 @@ function repairTree(doc: PDFDocument): boolean {
       typed = Kind.fromMapWithContext(new Map(node.entries()), context);
       typed.set(PDFName.of('Type'), PDFName.of(Kind === PDFPageTree ? 'Pages' : 'Page'));
       context.assign(ref, typed);
-      repaired = true;
     }
     if (!(kids instanceof PDFArray)) return 1;
-    const count = kids.asArray().reduce((total, kid) => total + walk(kid, depth + 1), 0);
+    let count = 0;
+    for (const [i, kid] of kids.asArray().entries()) {
+      const child = kid instanceof PDFRef ? context.lookup(kid) : kid;
+      const again = child instanceof PDFDict && seen.has(child) && !child.has(PDFName.of('Kids'));
+      if (again) kids.set(i, copyPage(context, child));
+      count += walk(again ? kids.get(i) : kid, depth + 1);
+    }
     const stated = typed.lookup(PDFName.of('Count'));
     if (!(stated instanceof PDFNumber) || stated.asNumber() !== count) {
       typed.set(PDFName.of('Count'), context.obj(count));
-      repaired = true;
     }
     return count;
   };
   walk(doc.catalog.get(PDFName.of('Pages')), 0);
-  return repaired;
 }
 
 /** Whether the viewer shows these same pages: as many, of the same sizes. */
 async function sameAsViewer(pdf: Blob, pages: PDFPage[]) {
-  const source = await openRaw(pdf);
-  try {
-    if (source.numPages !== pages.length) return false;
-    for (const [i, page] of pages.entries()) {
-      const view = (await getPage(source, i)).getViewport({ scale: 1 });
+  const shown = await viewerPages(pdf);
+  return (
+    shown.length === pages.length &&
+    pages.every((page, i) => {
       const size = displayedSize(geometry(page));
-      const off = Math.abs(view.width - size.width) + Math.abs(view.height - size.height);
-      if (!(off < 0.1)) return false;
-    }
-    return true;
-  } finally {
-    await closeRaw(source);
-  }
+      const off = Math.abs(shown[i].width - size.width) + Math.abs(shown[i].height - size.height);
+      return off < 0.1;
+    })
+  );
 }
 
 /**
@@ -104,17 +123,17 @@ async function sameAsViewer(pdf: Blob, pages: PDFPage[]) {
  */
 async function parse(pdf: Blob, bytes: Uint8Array<ArrayBuffer>) {
   if (!latin1.decode(bytes.subarray(0, 1024)).includes('%PDF-')) throw new PdfError('damaged');
-  const doc = await PDFDocument.load(bytes, { updateMetadata: false });
   // The end marker is the last thing written. Junk may follow it, but no objects.
   const end = lastEnd(bytes);
   if (end < 0 || /\d\s+\d+\s+obj\b/.test(latin1.decode(bytes.subarray(end)))) {
     throw new PdfError('damaged');
   }
-  const repaired = repairTree(doc);
+  const doc = await PDFDocument.load(bytes, { updateMetadata: false });
+  repairTree(doc);
   const pages = doc.getPages();
-  if (!pages.length || (repaired && !(await sameAsViewer(pdf, pages)))) {
-    throw new PdfError('damaged');
-  }
+  // pdf-lib takes the last of each object in the file, the viewer what the file's table
+  // points at: they have to have found the same pages.
+  if (!pages.length || !(await sameAsViewer(pdf, pages))) throw new PdfError('damaged');
   for (const { node } of pages) {
     const contents = node.get(PDFName.Contents);
     if (contents === undefined) continue;

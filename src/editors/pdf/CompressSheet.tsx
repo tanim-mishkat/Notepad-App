@@ -57,10 +57,18 @@ export default function CompressSheet({ open, onClose, item, blob, onRefused }: 
   const failed = made.status === 'failed' ? made.error : undefined;
   const unchanged = made.status === 'done' && !made.value.changed;
 
+  // Save may be asked for before the size is known. What then comes out no smaller is
+  // not kept under a name that says it is: the sheet says so instead, as it does anyway.
+  const smaller = async () => {
+    const result = await ready();
+    if (!result.changed) throw new DOMException('Nothing was made smaller', 'AbortError');
+    return result;
+  };
+
   const { task, problem, clearProblem, save, send } = useDelivery<Compressed>({
     open,
     busy,
-    ready,
+    ready: smaller,
     fileOf: (wanted) => ({ blob: wanted.blob, name: compressedName(item.name) }),
     keep: (wanted) => savePdfBeside(item, wanted.blob, compressedName(item.name)),
     onClose,

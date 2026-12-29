@@ -1,6 +1,6 @@
 import { useLiveQuery } from 'dexie-react-hooks';
 import { LoaderCircle, Upload } from 'lucide-react';
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { formatBytes } from '../../app/format';
 import { acceptFor, listByKind, type Item } from '../../db';
 import { pickAndImport } from '../../files/actions';
@@ -44,23 +44,41 @@ export default function AddPagesSheet({ open, onClose, item, onAdd }: Props) {
   const [working, setWorking] = useState<string>();
   const [problem, setProblem] = useState('');
 
-  async function add(items: Item[], id: string) {
-    if (working || !items.length) return;
-    setWorking(id);
-    setProblem('');
-    let at = items[0]!;
+  // Which asking this is: putting the sheet away takes back what was asked of it.
+  const asking = useRef(0);
+  const close = () => {
+    asking.current++;
+    setWorking(undefined);
+    onClose();
+  };
+
+  async function add(from: () => Promise<Item[]>, id: string) {
+    if (working) return;
+    const mine = asking.current;
+    const current = () => mine === asking.current;
+    let at: Item | undefined;
     try {
-      for (at of items) onAdd(await toAdd(at));
-      onClose();
+      // Choosing on the device may take any time, or come to nothing.
+      const items = await from();
+      if (!current() || !items.length) return;
+      setWorking(id);
+      setProblem('');
+      for (at of items) {
+        const added = await toAdd(at);
+        if (!current()) return;
+        onAdd(added);
+      }
+      if (current()) onClose();
     } catch (error) {
+      if (!current()) return;
       const why =
         error instanceof Unavailable
           ? error.message
           : errorMessage(error, 'Could not add this file. Try again.');
       // Which file, when it is one of several or of a list.
-      setProblem(`${at.name}: ${why}`);
+      setProblem(at ? `${at.name}: ${why}` : why);
     } finally {
-      setWorking(undefined);
+      if (current()) setWorking(undefined);
     }
   }
 
@@ -70,7 +88,7 @@ export default function AddPagesSheet({ open, onClose, item, onAdd }: Props) {
     );
 
   return (
-    <Sheet open={open} onClose={onClose} label="Add pages">
+    <Sheet open={open} onClose={close} label="Add pages">
       <h2 className="px-2 py-2 font-semibold">Add pages</h2>
       {problem && <ErrorText className="px-2 pb-2">{problem}</ErrorText>}
       <ul>
@@ -80,11 +98,12 @@ export default function AddPagesSheet({ open, onClose, item, onAdd }: Props) {
           trailing={spinner('device')}
           onSelect={() =>
             // Kept beside the document, like anything else that is imported.
-            void pickAndImport(acceptFor('pdf'), item.parentId).then((created) =>
-              add(
-                created.filter(({ kind }) => kind === 'pdf'),
-                'device',
-              ),
+            void add(
+              async () =>
+                (await pickAndImport(acceptFor('pdf'), item.parentId)).filter(
+                  ({ kind }) => kind === 'pdf',
+                ),
+              'device',
             )
           }
         />
@@ -95,7 +114,7 @@ export default function AddPagesSheet({ open, onClose, item, onAdd }: Props) {
             title={other.name}
             meta={formatBytes(other.size)}
             trailing={spinner(other.id)}
-            onSelect={() => void add([other], other.id)}
+            onSelect={() => void add(async () => [other], other.id)}
           />
         ))}
       </ul>

@@ -1,15 +1,12 @@
 import { useState } from 'react';
-import { navigate } from 'wouter/use-browser-location';
 import type { Item } from '../../db';
-import { itemHref } from '../../files/actions';
 import Button from '../../ui/Button';
 import Segmented, { type Option } from '../../ui/Segmented';
 import Sheet from '../../ui/Sheet';
-import { toast } from '../../ui/toast';
 import NumberField from '../image/NumberField';
-import { runCount, type RunResult } from '../run';
+import { runCount } from '../run';
 import { RunBar, RunDone, RunHeading } from '../RunProgress';
-import { useRun } from '../useRun';
+import { sayOpen, useRun } from '../useRun';
 import { assemble } from './engine';
 import { runMany } from './many';
 import { splitParts, toAssemble, type Slot } from './organise';
@@ -32,14 +29,6 @@ interface Props {
 type Mode = 'selected' | 'each' | 'every';
 
 const plural = (count: number, one: string) => `${count} ${count === 1 ? one : `${one}s`}`;
-
-const sayOpen = ({ saved }: RunResult) =>
-  saved.length === 1
-    ? toast('Saved', {
-        label: 'Open',
-        run: () => navigate(itemHref(saved[0]!), { state: { inApp: true } }),
-      })
-    : toast(`${saved.length} saved`);
 
 /** Pages out as new files: the selection as one, or the whole in equal parts. */
 export default function SplitSheet({

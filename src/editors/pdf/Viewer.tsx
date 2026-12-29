@@ -22,7 +22,7 @@ import {
   type Anchor,
 } from './layout';
 import type { LinkTarget } from './links';
-import PageView from './PageView';
+import PageView, { type Box } from './PageView';
 import { selectedText } from './textLayer';
 
 /** Space beside the pages. */
@@ -48,6 +48,8 @@ interface Props {
   active: boolean;
   hits?: (Hit[] | undefined)[];
   current?: Found | null;
+  /** Counts the times a match was asked for, so the same one is shown again. */
+  asked?: number;
   onPage: (page: number) => void;
   onZoom: (zoom: number) => void;
   onFind: () => void;
@@ -72,6 +74,7 @@ export default function Viewer({
   active,
   hits,
   current,
+  asked = 0,
   onPage,
   onZoom,
   onFind,
@@ -304,6 +307,11 @@ export default function Viewer({
         event.preventDefault();
         return zooms[event.key]!();
       }
+      if (command && event.key.toLowerCase() === 'a') {
+        // All of the document's text, and none of the screen around it.
+        event.preventDefault();
+        return void document.getSelection()?.selectAllChildren(element);
+      }
       // A focused control keeps its own keys; the pages take the rest.
       if (command || event.altKey || (target !== element && target.matches?.('button, a, [role]')))
         return;
@@ -328,26 +336,40 @@ export default function Viewer({
     return () => window.removeEventListener('keydown', onKey);
   }, [active, zoomAt]);
 
-  // The match being looked at is on a page that may not be drawn yet.
+  // A match is brought into view once each time it is asked for: when it becomes the one
+  // looked at, or is asked for again. Results still coming in and pages drawn again as
+  // they scroll past ask for nothing, so reading on is not pulled back.
+  const [matchPage, matchHit] = [current?.page, current?.hit];
+  const wanted = useRef<Found | null>(null);
+  useLayoutEffect(() => {
+    wanted.current =
+      matchPage === undefined || matchHit === undefined ? null : { page: matchPage, hit: matchHit };
+  }, [matchPage, matchHit, asked]);
   useEffect(() => {
-    if (!current) return;
     const element = scroller.current;
     const { layout, view } = now.current;
-    const pageTop = layout.tops[current.page];
-    if (!element || pageTop === undefined) return;
-    const bottom = pageTop + layout.heights[current.page]!;
-    // Once it is in reach, the page itself asks for the match to be shown.
-    if (bottom < element.scrollTop || pageTop > element.scrollTop + view.height) goTo(current.page);
-  }, [current, goTo]);
+    if (!element || matchPage === undefined) return;
+    const pageTop = layout.tops[matchPage];
+    if (pageTop === undefined) return;
+    const bottom = pageTop + layout.heights[matchPage]!;
+    // Its page may not be drawn yet; once it is in reach, the page itself says where the match is.
+    if (bottom < element.scrollTop || pageTop > element.scrollTop + view.height) goTo(matchPage);
+  }, [matchPage, matchHit, asked, goTo]);
 
-  const onReveal = useCallback((page: number, y: number, height: number) => {
+  const onReveal = useCallback((page: number, hit: number, box: Box) => {
     const element = scroller.current;
-    const { layout, view } = now.current;
+    const { layout, left, view } = now.current;
+    const want = wanted.current;
     if (!element || layout.tops[page] === undefined) return;
-    const at = layout.tops[page] + y;
-    const margin = Math.min(48, view.height / 4);
-    if (at < element.scrollTop + margin || at + height > element.scrollTop + view.height - margin)
-      element.scrollTop = at - view.height / 3;
+    if (want?.page !== page || want.hit !== hit) return;
+    wanted.current = null;
+    const [x, y] = [left + box.x, layout.tops[page] + box.y];
+    const margin = Math.min(48, view.height / 4, view.width / 4);
+    if (y < element.scrollTop + margin || y + box.height > element.scrollTop + view.height - margin)
+      element.scrollTop = y - view.height / 3;
+    // Zoomed in, the page is wider than the view.
+    if (x < element.scrollLeft + margin || x + box.width > element.scrollLeft + view.width - margin)
+      element.scrollLeft = x - view.width / 3;
   }, []);
 
   const onLink = useCallback(
@@ -368,7 +390,7 @@ export default function Viewer({
       tabIndex={0}
       role="region"
       aria-label={`${name}, ${pages.length} ${pages.length === 1 ? 'page' : 'pages'}`}
-      className="pdf-scroll relative min-h-0 flex-1 overflow-auto bg-surface"
+      className="pdf-scroll relative min-h-0 flex-1 overflow-auto bg-(--desk)"
       onScroll={onScroll}
       onCopy={(event) => {
         // Runs lie over the page in no order a browser would copy them in.
@@ -395,6 +417,7 @@ export default function Viewer({
                 sharpWidth={sharpWidth}
                 hits={hits?.[page]}
                 current={current?.page === page ? current.hit : undefined}
+                asked={current?.page === page ? asked : undefined}
                 onReveal={onReveal}
                 onLink={onLink}
               />

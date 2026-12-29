@@ -1,6 +1,7 @@
 // The pdf.js side: the library, its files, and opening a document with it.
 import type { PDFDocumentProxy, PDFPageProxy } from 'pdfjs-dist';
-import { MAX_VIEW_BYTES, PdfError, readBytes, toPdfError } from './types';
+import { breathe } from './queue';
+import { MAX_VIEW_BYTES, PdfError, readBytes, toPdfError, type Size } from './types';
 
 type Library = typeof import('pdfjs-dist');
 
@@ -91,3 +92,32 @@ export async function isEncrypted(doc: PDFDocumentProxy) {
 }
 
 export const closeRaw = (doc: PDFDocumentProxy) => doc.loadingTask.destroy().catch(() => {});
+
+/** The sizes of the pages the viewer has shown of a file, for writes to be held against. */
+const shown = new WeakMap<Blob, Size[]>();
+
+export const rememberPages = (pdf: Blob, pages: Size[]) =>
+  void shown.set(
+    pdf,
+    pages.map(({ width, height }) => ({ width, height })),
+  );
+
+/** As remembered; else the file is opened to see, at the cost of a second parse. */
+export async function viewerPages(pdf: Blob): Promise<Size[]> {
+  if (!shown.has(pdf)) {
+    const doc = await openRaw(pdf);
+    try {
+      const pages: Size[] = [];
+      for (let i = 0; i < doc.numPages; i++) {
+        await breathe();
+        const page = await getPage(doc, i);
+        pages.push(page.getViewport({ scale: 1 }));
+        page.cleanup();
+      }
+      rememberPages(pdf, pages);
+    } finally {
+      await closeRaw(doc);
+    }
+  }
+  return shown.get(pdf)!;
+}

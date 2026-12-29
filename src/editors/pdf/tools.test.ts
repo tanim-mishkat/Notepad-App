@@ -87,6 +87,10 @@ describe('names', () => {
   it('marks what was done, once', () => {
     expect(editedName('Report.pdf')).toBe('Report (edited).pdf');
     expect(editedName('Report (edited).pdf')).toBe('Report (edited).pdf');
+    // The number is the folder's, put there to tell two results apart.
+    expect(editedName('Report (edited) 2.pdf')).toBe('Report (edited).pdf');
+    expect(compressedName('Report (merged) 12.pdf')).toBe('Report (compressed).pdf');
+    expect(editedName('Chapter 2.pdf')).toBe('Chapter 2 (edited).pdf');
     expect(compressedName('Report (edited).PDF')).toBe('Report (compressed).pdf');
     expect(resizedName('Report')).toBe('Report (resized).pdf');
   });

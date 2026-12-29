@@ -1,6 +1,6 @@
 // @vitest-environment node
 // What can be rewritten: damaged, encrypted and oversized files.
-import { PDFDocument, PDFName } from '@cantoo/pdf-lib';
+import { PDFArray, PDFDocument, PDFName } from '@cantoo/pdf-lib';
 import pdfMake from 'pdfmake/build/pdfmake';
 import courier from 'pdfmake/build/standard-fonts/Courier';
 import { beforeAll, describe, expect, it } from 'vitest';
@@ -18,6 +18,7 @@ import {
 } from '.';
 import { makeDoc, toBlob, useFakeWorker, words } from './fixture';
 import { MAX_WRITE_BYTES, readOnlyReason } from './types';
+import { lastEnd } from './writer';
 
 beforeAll(async () => {
   await useFakeWorker();
@@ -88,6 +89,52 @@ describe('a damaged file', () => {
     const to = text.indexOf('endobj', from) + 'endobj'.length;
     const pdf = file(text.slice(0, from) + text.slice(to));
     expect(await code(resizePages(pdf, 'a4'))).toBe('damaged');
+  });
+
+  it('is one when it holds other pages than its table points at', async () => {
+    const text = await plain();
+    const source = await PDFDocument.load(await file(text).arrayBuffer());
+    // The second page again, narrower: not in the table, so the viewer keeps the first.
+    const from = text.indexOf(`\n${String(source.getPage(1).ref).replace(' R', ' obj')}\n`);
+    const object = text.slice(from, text.indexOf('endobj', from) + 'endobj'.length);
+    const narrower = object.replace(/(\/MediaBox\s*\[\s*\S+\s+\S+\s+)\S+/, '$1111');
+    expect(narrower).not.toBe(object);
+    const table = text.lastIndexOf('\nxref') + 1;
+    const doctored = `${text.slice(0, table)}${narrower}\n${text.slice(table)}`;
+    const at = doctored.lastIndexOf('\nxref') + 1;
+    const pdf = file(doctored.replace(/startxref\s+\d+/, `startxref\n${at}`));
+    expect((await info(pdf)).pages.map((page) => page.width)).toEqual([300, 300, 300]);
+    expect(await code(resizePages(pdf, 'a4'))).toBe('damaged');
+  });
+
+  it('gives a page listed twice a second object', async () => {
+    const { doc } = await makeDoc([{ text: ['a'] }, { text: ['b'] }]);
+    const kids = doc.catalog.Pages().lookup(PDFName.of('Kids'), PDFArray);
+    kids.push(kids.get(0));
+    doc.catalog.Pages().set(PDFName.of('Count'), doc.context.obj(3));
+    const pdf = toBlob(await doc.save({ useObjectStreams: false }));
+    expect((await info(pdf)).pages).toHaveLength(3);
+    const out = await resizePages(pdf, 'a4');
+    expect(await words(out)).toEqual(['a', 'b', 'a']);
+    const result = await PDFDocument.load(await out.arrayBuffer());
+    expect(new Set(result.getPages().map((page) => String(page.ref))).size).toBe(3);
+    const marked = await applyMarks(pdf, [
+      { type: 'text', page: 2, x: 20, y: 20, text: 'once', size: 12, color: '#000000' },
+    ]);
+    expect((await words(marked)).map((page) => page.includes('once'))).toEqual([
+      false,
+      false,
+      true,
+    ]);
+  });
+
+  it('finds the end of a large file of near misses at once', () => {
+    const misses = new Uint8Array(40 * 2 ** 20).fill(0x25);
+    const start = performance.now();
+    expect(lastEnd(misses)).toBe(-1);
+    expect(performance.now() - start).toBeLessThan(2000);
+    misses.set([0x25, 0x25, 0x45, 0x4f, 0x46], misses.length - 2 ** 20);
+    expect(lastEnd(misses)).toBe(misses.length - 2 ** 20);
   });
 
   it('is put right when only the count is too high', async () => {

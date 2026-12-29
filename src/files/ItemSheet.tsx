@@ -8,6 +8,7 @@ import Confirm from './Confirm';
 import { toastError } from './errors';
 import { exportActions, itemActions } from './itemActions';
 import MovePicker from './MovePicker';
+import { usePending } from './pending';
 import RenameForm from './RenameForm';
 import { closeSheet, useItemSheet, type SheetView } from './sheetStore';
 
@@ -44,6 +45,7 @@ const isMenu = (view: SheetView) => view === 'actions' || view === 'export';
 function Content() {
   const { view, items, anchor, onDone } = useItemSheet();
   const item = items[0];
+  const pending = usePending(item?.id);
 
   if (view === 'empty') {
     return (
@@ -79,12 +81,16 @@ function Content() {
         <h2 className="min-w-0 truncate font-semibold">{item.name}</h2>
       </div>
       {view === 'export' && <h3 className="px-3 py-2 text-sm font-semibold text-text-2">Export</h3>}
+      {/* Why there is no sharing or exporting just now. */}
+      {pending && isMenu(view) && (
+        <p className="px-3 py-2 text-sm text-text-2">{pending}. Save them to share or export.</p>
+      )}
       {view === 'rename' ? (
         <RenameForm item={item} onDone={closeSheet} />
       ) : view === 'export' ? (
-        <ActionList actions={exportActions(item)} />
+        <ActionList actions={exportActions(item, !!pending)} />
       ) : (
-        <ActionList actions={itemActions(item)} />
+        <ActionList actions={itemActions(item, !!pending)} />
       )}
     </div>
   );

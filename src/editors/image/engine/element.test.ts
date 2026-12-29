@@ -10,6 +10,7 @@ const fake = vi.hoisted(() => ({
 vi.mock('./render', () => ({ createSurface: fake.createSurface, release: fake.release }));
 
 let loads: boolean;
+const decode = vi.fn<() => Promise<void>>();
 const sources: string[] = [];
 
 class FakeImage {
@@ -17,6 +18,7 @@ class FakeImage {
   naturalHeight = 300;
   onload?: () => void;
   onerror?: () => void;
+  decode = decode;
   set src(url: string) {
     sources.push(url);
     queueMicrotask(() => (loads ? this.onload!() : this.onerror!()));
@@ -29,6 +31,7 @@ const createImageBitmap = vi.fn<(...args: unknown[]) => Promise<{ close: () => v
 beforeEach(() => {
   vi.clearAllMocks();
   createImageBitmap.mockResolvedValue({ close: vi.fn() });
+  decode.mockResolvedValue();
   loads = true;
   sources.length = 0;
   fake.createSurface.mockReturnValue(fake.surface);
@@ -65,6 +68,28 @@ describe('load', () => {
     const region = { x: 0, y: 0, width: 4, height: 4 };
     await expect(loaded.rasterize(region, region)).rejects.toThrow();
     expect(fake.release).toHaveBeenCalled();
+  });
+
+  it('draws only once the pixels are decoded, which reading the size does not wait for', async () => {
+    let decoded!: () => void;
+    decode.mockReturnValue(new Promise((resolve) => (decoded = resolve)));
+    const loaded = await load(new Blob(['x']), 'jpeg');
+    expect(decode).not.toHaveBeenCalled();
+    const region = { x: 0, y: 0, width: 4, height: 4 };
+    const drawn = loaded.rasterize(region, region);
+    await Promise.resolve();
+    expect(fake.surface.ctx.drawImage).not.toHaveBeenCalled();
+    decoded();
+    await drawn;
+    expect(fake.surface.ctx.drawImage).toHaveBeenCalled();
+  });
+
+  it('rejects rather than draw what does not decode', async () => {
+    decode.mockRejectedValue(new DOMException('', 'EncodingError'));
+    const loaded = await load(new Blob(['x']), 'jpeg');
+    const region = { x: 0, y: 0, width: 4, height: 4 };
+    await expect(loaded.rasterize(region, region)).rejects.toThrow('Could not read this image');
+    expect(fake.createSurface).not.toHaveBeenCalled();
   });
 
   it.each([

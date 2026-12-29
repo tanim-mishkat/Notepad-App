@@ -11,6 +11,8 @@ let device: {
   /** Whether a canvas of this size really gets memory. */
   holds: (size: Size) => boolean;
   encode: (canvas: FakeCanvas, type: string) => Promise<Blob>;
+  /** Decoding gave nothing to see. */
+  clear?: boolean;
 };
 
 type FakeBitmap = Size & { close: ReturnType<typeof vi.fn> };
@@ -29,7 +31,11 @@ class FakeCanvas {
     clearRect: () => {},
     setTransform: () => {},
     drawImage: (...args: unknown[]) => void this.draws.push(args),
-    getImageData: () => ({ data: [0, 0, 0, device.holds(this.size) ? 255 : 0] }),
+    getImageData: () => {
+      const looked = device.clear && this.size.width === 8 && this.draws.length > 0;
+      const seen = device.holds(this.size) && !looked;
+      return { data: [0, 0, 0, seen ? 255 : 0] };
+    },
   };
 
   constructor(width: number, height: number) {
@@ -79,8 +85,8 @@ const job = (edits: Edits = {}, output: Partial<Output> = {}, more: Partial<Job>
   ...more,
 });
 
-/** The canvases of an image, without the 1x1 ones that test what the browser can do. */
-const pictures = () => canvases.filter(({ size }) => size.width * size.height > 1);
+/** The canvases of an image, without the tiny ones that look at the browser or a decode. */
+const pictures = () => canvases.filter(({ size }) => size.width * size.height > 64);
 
 const expectAllFreed = () => {
   for (const made of bitmaps) expect(made.close).toHaveBeenCalled();
@@ -104,7 +110,14 @@ describe('decoding', () => {
   });
 
   /** The canvases drawn from the decoded bitmap. */
-  const copies = () => canvases.filter((canvas) => canvas.draws[0]?.[0] === bitmaps[0]);
+  const copies = () => pictures().filter((canvas) => canvas.draws[0]?.[0] === bitmaps[0]);
+
+  it('takes a bitmap with nothing in it for a file that was not read', async () => {
+    device.clear = true;
+    await expect(render(job())).rejects.toMatchObject({ code: 'unreadable' });
+    expect(pictures()).toEqual([]);
+    expectAllFreed();
+  });
 
   // `createImageBitmap(bitmap, x, y, ...)` takes the wrong part of a turned photo in Chromium.
   it('copies a crop through a canvas of its own before scaling it', async () => {

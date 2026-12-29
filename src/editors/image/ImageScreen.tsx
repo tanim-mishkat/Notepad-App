@@ -36,6 +36,7 @@ import { TopBarSlot } from '../../ui/topBarSlot';
 import { useSingleFlight } from '../../ui/useSingleFlight';
 import CropBox from './CropBox';
 import { discardWithUndo } from '../drafts';
+import { blobId } from '../read';
 import { dropDraft, wantedDraft } from './drafts';
 import {
   cropInView,
@@ -65,14 +66,6 @@ const dimensions = ({ width, height }: Size) => `${width} × ${height}`;
 function spoken(done: string, source: Size, before: Edits, after: Edits) {
   const size = dimensions(outputSize(source, after));
   return size === dimensions(outputSize(source, before)) ? done : `${done}, ${size}`;
-}
-
-/** Tells one picture's bytes from another's, for state that belongs to one of them. */
-const blobIds = new WeakMap<Blob, number>();
-let lastBlobId = 0;
-function blobId(blob: Blob) {
-  if (!blobIds.has(blob)) blobIds.set(blob, ++lastBlobId);
-  return blobIds.get(blob)!;
 }
 
 /** Follows an element's size. Stays at zero where nothing is laid out. */

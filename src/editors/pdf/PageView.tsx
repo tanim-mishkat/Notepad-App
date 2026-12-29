@@ -3,7 +3,7 @@ import Button from '../../ui/Button';
 import ErrorText from '../../ui/ErrorText';
 import type { PdfDocument, PdfLink, Size, TextItem } from './engine';
 import { hitParts, indexPage, type Hit } from './find';
-import { linkLabel, linkTarget, type LinkTarget } from './links';
+import { pageLinks, type LinkTarget } from './links';
 import { naturalWidth } from './measure';
 import { layerItems, partBox, spanBox } from './textLayer';
 
@@ -29,9 +29,18 @@ interface Props {
   hits?: Hit[];
   /** Which of the hits is the one being looked at. */
   current?: number;
-  /** Asks for a stretch of this page, in its own pixels, to be brought into view. */
-  onReveal: (page: number, y: number, height: number) => void;
+  /** Changes when the match looked at is asked for again. */
+  asked?: number;
+  /** Says where a match of this page is, in its own pixels, for it to be brought into view. */
+  onReveal: (page: number, hit: number, box: Box) => void;
   onLink: (target: LinkTarget) => void;
+}
+
+export interface Box {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
 }
 
 function release(canvas: Element | null | undefined) {
@@ -50,6 +59,7 @@ function PageView({
   sharpWidth,
   hits,
   current,
+  asked,
   onReveal,
   onLink,
 }: Props) {
@@ -125,14 +135,7 @@ function PageView({
     () => items?.map((item) => spanBox(item, TEXT_SCALE, naturalWidth(item.text))),
     [items],
   );
-  const targets = useMemo(
-    () =>
-      links.flatMap((link) => {
-        const target = linkTarget(link, doc.info.pages.length);
-        return target ? [{ rect: link.rect, target }] : [];
-      }),
-    [links, doc],
-  );
+  const targets = useMemo(() => pageLinks(links, doc.info.pages.length), [links, doc]);
 
   const view = width / size.width;
   const marks = useMemo(() => {
@@ -145,17 +148,23 @@ function PageView({
     );
   }, [items, hits]);
 
-  // Asked once for each match looked at, not again as the page is zoomed.
+  // Said of the match looked at, and again when it is asked for again; not as the page is
+  // zoomed. Whether that moves anything is for whoever asked.
   const first = current === undefined ? undefined : marks[current]?.[0];
-  const reveal = useRef({ onReveal, view });
+  const reveal = useRef({ onReveal, view, current });
   useEffect(() => {
-    reveal.current = { onReveal, view };
+    reveal.current = { onReveal, view, current };
   });
   useEffect(() => {
-    if (!first) return;
-    const { onReveal, view } = reveal.current;
-    onReveal(page, first.y * view, first.height * view);
-  }, [first, page]);
+    const { onReveal, view, current } = reveal.current;
+    if (!first || current === undefined) return;
+    onReveal(page, current, {
+      x: first.x * view,
+      y: first.y * view,
+      width: first.width * view,
+      height: first.height * view,
+    });
+  }, [first, page, asked]);
 
   return (
     <div
@@ -166,7 +175,8 @@ function PageView({
     >
       <div ref={holder} className="size-full" />
       {failed && (
-        <div className="pdf-layer flex flex-col items-center justify-center gap-2 p-4">
+        // Not paper: nothing of the page is here, and the words are the theme's own.
+        <div className="pdf-layer flex flex-col items-center justify-center gap-2 bg-surface p-4">
           <ErrorText>This page could not be shown.</ErrorText>
           <Button variant="ghost" className="text-text" onClick={() => setTries(tries + 1)}>
             Retry
@@ -210,13 +220,13 @@ function PageView({
             {item.text}
           </span>
         ))}
-        {targets.map(({ rect, target }, i) => (
+        {targets.map(({ rect, target, label }, i) => (
           <button
             key={i}
             type="button"
             className="pdf-link"
-            title={linkLabel(target)}
-            aria-label={`Link: ${linkLabel(target)}`}
+            title={label}
+            aria-label={`Link: ${label}`}
             style={{
               left: rect.x * TEXT_SCALE,
               top: rect.y * TEXT_SCALE,

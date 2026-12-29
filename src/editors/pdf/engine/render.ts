@@ -10,7 +10,7 @@ import {
 } from '../../image/engine/render';
 import { abortError, throwIfAborted } from '../../image/engine/types';
 import { normalizeRotation } from './geometry';
-import { closeRaw, getPage, isEncrypted, openRaw } from './pdfjs';
+import { closeRaw, getPage, isEncrypted, openRaw, rememberPages } from './pdfjs';
 import { breathe, enqueue, nextTurn } from './queue';
 import { inReadingOrder, toTextItems } from './text';
 import {
@@ -212,7 +212,9 @@ export async function pageLinks(doc: PDFDocumentProxy, index: number): Promise<P
 export async function info(pdf: Blob, password?: string): Promise<PdfInfo> {
   const doc = await openRaw(pdf, password);
   try {
-    return await describe(doc, pdf.size);
+    const details = await describe(doc, pdf.size);
+    rememberPages(pdf, details.pages);
+    return details;
   } finally {
     await closeRaw(doc);
   }
@@ -223,6 +225,7 @@ export async function open(pdf: Blob, password?: string): Promise<PdfDocument> {
   let details: PdfInfo;
   try {
     details = await describe(doc, pdf.size);
+    rememberPages(pdf, details.pages);
   } catch (error) {
     await closeRaw(doc);
     throw error;

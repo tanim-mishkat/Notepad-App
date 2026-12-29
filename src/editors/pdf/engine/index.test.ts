@@ -18,7 +18,7 @@ import {
 } from '.';
 import { convert, targetsFor } from '../../../convert/registry';
 import { fakeJpeg, makeDoc, makePdf, png, toBlob, useFakeWorker } from './fixture';
-import { readJpeg } from './jpeg';
+import { readJpeg } from '../../image/engine/jpeg';
 import { enqueue } from './queue';
 import { inReadingOrder, toPlainText, toTextItems } from './text';
 import { MAX_VIEW_BYTES, MAX_WRITE_BYTES, type TextItem } from './types';
@@ -527,7 +527,6 @@ describe('right-to-left lines', () => {
       ['https', '://', 'example', '.', 'com', '/', 'path', ' ', 'ראה'],
       'ראה https://example.com/path',
     ],
-    ['Latin words inside', ['סוף', ' ', 'New', ' ', 'York', ' ', 'עיר'], 'עיר New York סוף'],
     [
       'one Arabic word in English',
       ['the ', 'word ', ...glyphs('قلم'), ' means pen'],
@@ -570,6 +569,50 @@ describe('right-to-left lines', () => {
     const items = inReadingOrder([...first, ...second]);
     expect(items.map((item) => item.text).join('')).toBe('א בג ד');
     expect(items.map((item) => item.endOfLine)).toEqual([false, false, true, false, false, false]);
+  });
+
+  /** The text of the first of these lines, on a page with the rest. */
+  const readOnPage = (...lines: string[][]) => {
+    const items = lines.flatMap((texts, row) => {
+      const line = shown(...texts).map((item) => ({ ...item, y: 100 + 30 * row }));
+      line.at(-1)!.endOfLine = true;
+      return line;
+    });
+    const ordered = inReadingOrder(items);
+    const end = ordered.findIndex((item) => item.endOfLine);
+    return ordered
+      .slice(0, end + 1)
+      .map((item) => item.text)
+      .join('');
+  };
+  const english = ['The rest of this page is written in English, at some length.'];
+  const hebrew = ['המשך', ' ', 'העמוד', ' ', 'כתוב', ' ', 'בעברית', ' ', 'באריכות'];
+  const city = ['עיר', ' ', 'היא', ' ', 'ירושלים'];
+
+  it.each([
+    [
+      'a Hebrew sentence in an English one',
+      english,
+      ['He wrote ', ...city, ' here'],
+      'He wrote ירושלים היא עיר here',
+    ],
+    ['an English line with one Hebrew letter', english, ['Excel ', 'ו', ' Word'], 'Excel ו Word'],
+    ['the same letter in a Hebrew page', hebrew, ['Word', ' ', 'ו', ' ', 'Excel'], 'Excel ו Word'],
+    [
+      'Latin words on a Hebrew page',
+      hebrew,
+      ['סוף', ' ', 'New York', ' ', 'עיר'],
+      'עיר New York סוף',
+    ],
+    ['a Hebrew line on an English page', english, city, 'ירושלים היא עיר'],
+    ['an English line on a Hebrew page', hebrew, ['Hello', ' ', 'world'], 'Hello world'],
+  ])('reads %s', (_, rest, line, logical) => {
+    expect(readOnPage(line, rest)).toBe(logical);
+  });
+
+  it('does not let web addresses decide the page', () => {
+    const address = ['https://example.com/a/very/long/address/of/a/page'];
+    expect(readOnPage(['ב', ' ', 'א'], address, address)).toBe('א ב');
   });
 
   it('gives a space to a gap without one', () => {

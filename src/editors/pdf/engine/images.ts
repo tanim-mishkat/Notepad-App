@@ -11,11 +11,11 @@ import {
   type PDFPage,
 } from '@cantoo/pdf-lib';
 import { probe, processImage } from '../../image/engine';
+import { readJpeg, type Jpeg } from '../../image/engine/jpeg';
 import { createSurface, release } from '../../image/engine/render';
 import { SNIFF_BYTES, sniff } from '../../image/engine/sniff';
 import { abortError, ImageError } from '../../image/engine/types';
 import { imageMatrix } from './geometry';
-import { readJpeg, type Jpeg } from './jpeg';
 import { breathe } from './queue';
 import {
   MAX_WRITE_BYTES,
@@ -104,15 +104,15 @@ function jpegPicture(jpeg: Jpeg, orientation: number, natural: Size): Picture {
   return { bytes, png: false, orientation, natural, profile: fits ? profile : undefined };
 }
 
+/** The engine's "cannot read" is this package's `bad-image`; its other errors say more. */
+const refused = (error: unknown) =>
+  error instanceof ImageError && error.code === 'unreadable' ? new PdfError('bad-image') : error;
+
 /**
  * A picture ready to embed. JPEG and PNG of a sensible size go in as they are, their private
  * data removed; the rest goes through the image engine.
  */
-export async function readPicture(
-  blob: Blob,
-  wanted: Wanted,
-  signal?: AbortSignal,
-): Promise<Picture> {
+async function toPicture(blob: Blob, wanted: Wanted, signal?: AbortSignal): Promise<Picture> {
   const head = new Uint8Array(await blob.slice(0, SNIFF_BYTES).arrayBuffer());
   const format = sniff(head);
   if (!format) throw new PdfError('bad-image');
@@ -127,8 +127,8 @@ export async function readPicture(
         : jpeg;
     const natural = { width, height };
     const size = wanted(natural, false);
-    // CMYK, 12-bit, lossless or arithmetic coding go through the browser, which writes
-    // them as ordinary JPEGs.
+    // CMYK and 12-bit go through the browser, which writes them as ordinary JPEGs. The
+    // engine refuses lossless and arithmetic coding.
     const ordinary = jpeg && jpeg.frame <= 2 && jpeg.precision === 8 && jpeg.components !== 4;
     if (ordinary && close(natural, size)) return jpegPicture(jpeg, jpeg.orientation, natural);
     const result = await processImage(
@@ -163,6 +163,11 @@ export async function readPicture(
   const bytes = await readBytes(output, MAX_WRITE_BYTES);
   return { bytes, png: !opaque, orientation: 1, natural };
 }
+
+export const readPicture = (blob: Blob, wanted: Wanted, signal?: AbortSignal): Promise<Picture> =>
+  toPicture(blob, wanted, signal).catch((error) => {
+    throw refused(error);
+  });
 
 export async function embedPicture(doc: PDFDocument, picture: Picture): Promise<PDFImage> {
   try {

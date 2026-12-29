@@ -1,17 +1,14 @@
 import { useState } from 'react';
-import { navigate } from 'wouter/use-browser-location';
 import { formatBytes } from '../../app/format';
 import type { Item } from '../../db';
-import { itemHref } from '../../files/actions';
 import Button from '../../ui/Button';
 import ErrorText from '../../ui/ErrorText';
 import Segmented, { type Option } from '../../ui/Segmented';
 import Sheet from '../../ui/Sheet';
-import { toast } from '../../ui/toast';
 import { useMade } from '../../ui/useMade';
-import { runCount, type RunResult } from '../run';
+import { runCount } from '../run';
 import { RunBar, RunDone, RunHeading } from '../RunProgress';
-import { useRun } from '../useRun';
+import { sayOpen, useRun } from '../useRun';
 import type { PdfDocument } from './engine';
 import { runMany } from './many';
 import { saveImageBeside } from './save';
@@ -35,22 +32,17 @@ const FORMATS: Option<Format>[] = [
   { value: 'jpeg', label: 'JPEG' },
   { value: 'png', label: 'PNG' },
 ];
-const RESOLUTIONS: Option<number>[] = DPI.map((dpi) => ({ value: dpi, label: `${dpi} dpi` }));
-
-/** One saved alone can be opened from where it is told. */
-const sayOpen = ({ saved }: RunResult) =>
-  saved.length === 1
-    ? toast('Saved', {
-        label: 'Open',
-        run: () => navigate(itemHref(saved[0]!), { state: { inApp: true } }),
-      })
-    : toast(`${saved.length} saved`);
+// The pixels are said in the line below: the choice itself needs no unit.
+const RESOLUTIONS: Option<number>[] = Object.entries(DPI).map(([label, value]) => ({
+  value,
+  label,
+}));
 
 /** Pages as pictures: new image files beside the PDF. */
 export default function ToImagesSheet({ open, onClose, item, doc, current, selected }: Props) {
   const { pages } = doc.info;
   const [format, setFormat] = useState<Format>('jpeg');
-  const [dpi, setDpi] = useState(150);
+  const [dpi, setDpi] = useState(DPI.Medium);
   const [picked, setPicked] = useState<Scope>('all');
   const { phase, running, start, cancel } = useRun({ open, onClose, saved: sayOpen });
 

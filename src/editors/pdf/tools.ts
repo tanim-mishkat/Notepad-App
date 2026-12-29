@@ -1,5 +1,6 @@
 // The choices of the PDF tools and what they mean to the engine. Pure.
 import { baseName } from '../../db/kinds';
+import { withoutMark } from '../names';
 import type { CompressOptions, PageSize, Size } from './engine';
 
 export type Level = 'light' | 'strong';
@@ -68,7 +69,8 @@ export const inUnit = (points: number, unit: Unit) =>
 export const MARGINS = { none: 0, small: 18, large: 36 };
 export type Margin = keyof typeof MARGINS;
 
-export const DPI = [72, 150, 300];
+/** How fine a page's picture is, in dots an inch, by what it is called. */
+export const DPI = { Small: 72, Medium: 150, Large: 300 };
 
 /** The pixels a page comes to at `dpi`. */
 export const pixelSize = ({ width, height }: Size, dpi: number): Size => ({
@@ -78,8 +80,8 @@ export const pixelSize = ({ width, height }: Size, dpi: number): Size => ({
 
 /** Only `.pdf` is taken off: "Report v1.2" is a whole name. */
 const stemOf = (name: string) => (/\.pdf$/i.test(name) ? baseName(name) : name);
-const MARK = / \((?:edited|compressed|resized|merged)\)$/;
-const marked = (name: string, mark: string) => `${stemOf(name).replace(MARK, '')} (${mark}).pdf`;
+const MARKS = ['edited', 'compressed', 'resized', 'merged'];
+const marked = (name: string, mark: string) => `${withoutMark(stemOf(name), MARKS)} (${mark}).pdf`;
 
 export const editedName = (name: string) => marked(name, 'edited');
 export const compressedName = (name: string) => marked(name, 'compressed');

@@ -1,10 +1,14 @@
 import 'fake-indexeddb/auto';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { Blob as NodeBlob } from 'node:buffer';
-import { useImperativeHandle, type Ref } from 'react';
+import { useImperativeHandle, useState, type Ref } from 'react';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createItem, db, getBlob, listChildren, type Item } from '../../db';
+import ItemSheet from '../../files/ItemSheet';
+import { closeSheet, openSheet } from '../../files/sheetStore';
+import { dismissTop } from '../../ui/dismiss';
 import { useToast } from '../../ui/toast';
+import { TopBarSlot } from '../../ui/topBarSlot';
 import type * as Engine from './engine';
 import { PdfError } from './engine';
 import PdfScreen from './PdfScreen';
@@ -18,14 +22,22 @@ vi.mock('../../platform', () => platform);
 // The pages are drawn in a real browser; here the viewer is where they would be.
 const viewer = vi.hoisted(() => ({ goTo: vi.fn(), page: 0 }));
 vi.mock('./Viewer', () => ({
-  default: function Viewer({ ref, hits }: { ref: Ref<ViewerHandle>; hits?: unknown[] }) {
+  default: function Viewer({
+    ref,
+    hits,
+    asked,
+  }: {
+    ref: Ref<ViewerHandle>;
+    hits?: unknown[];
+    asked?: number;
+  }) {
     useImperativeHandle(ref, () => ({
       goTo: viewer.goTo,
       zoomBy: () => {},
       resetZoom: () => {},
       page: () => viewer.page,
     }));
-    return <div data-testid="viewer" data-hits={hits ? 'on' : 'off'} />;
+    return <div data-testid="viewer" data-hits={hits ? 'on' : 'off'} data-asked={asked} />;
   },
 }));
 
@@ -98,6 +110,17 @@ beforeEach(async () => {
 
 afterEach(cleanup);
 
+/** The screen under a top bar, where it puts some of its buttons. */
+function Screen({ item }: { item: Item }) {
+  const [slot, setSlot] = useState<HTMLElement | null>(null);
+  return (
+    <TopBarSlot value={slot}>
+      <div ref={setSlot} />
+      <PdfScreen item={item} />
+    </TopBarSlot>
+  );
+}
+
 async function show(doc: ReturnType<typeof fakeDoc> | PdfError) {
   if (doc instanceof PdfError) engine.open.mockRejectedValue(doc);
   else engine.open.mockResolvedValue(doc);
@@ -108,8 +131,8 @@ async function show(doc: ReturnType<typeof fakeDoc> | PdfError) {
     parentId: folder.id,
     blob: new Blob(['the original']),
   });
-  render(<PdfScreen item={item} />);
-  return { folder, item };
+  const view = render(<Screen item={item} />);
+  return { folder, item, view };
 }
 
 const tools = (name = 'PDF tools') =>
@@ -120,6 +143,50 @@ const press = (name: string | RegExp) => fireEvent.click(screen.getByRole('butto
 const tile = (page: number) => screen.getByRole('button', { name: new RegExp(`^Page ${page}\\b`) });
 const names = async (folder: Item) => (await listChildren(folder.id)).map(({ name }) => name);
 const bytes = async (item: Item) => (await getBlob(item.id))!.text();
+/** A promise settled from outside: for a file that is still being written. */
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (error: unknown) => void;
+  const promise = new Promise<T>((yes, no) => {
+    resolve = yes;
+    reject = no;
+  });
+  return { promise, resolve, reject };
+}
+const said = () => useToast.getState().current;
+/** Time for what follows a goodbye to have been said, if it is going to be. */
+const settle = () => act(() => new Promise<void>((resolve) => setTimeout(resolve, 60)));
+const VIEW_TOOLS = ['Find', 'Pages', 'Compress', 'Resize pages', 'Save as images'];
+/** The rows of the file's own menu, as the top bar's More opens it. */
+function menu(item: Item) {
+  act(() => openSheet('actions', [item]));
+  const sheet = document.querySelector<HTMLElement>('dialog[aria-label="Actions"]')!;
+  const rows = within(sheet)
+    .getAllByRole('button', { hidden: true })
+    .map((row) => row.textContent);
+  const text = sheet.textContent;
+  act(closeSheet);
+  return { rows, text };
+}
+const HANDS_ON = ['Duplicate', 'Share', 'Save copy', 'Export'];
+
+async function sealed() {
+  engine.open.mockImplementation(async (_blob: Blob, password?: string) => {
+    if (!password) throw new PdfError('password');
+    if (password !== 'letmein') throw new PdfError('wrong-password');
+    return fakeDoc(2, { encrypted: true, readOnly: 'protected' });
+  });
+  const folder = await createItem({ kind: 'folder', name: 'Work' });
+  const item = await createItem({
+    kind: 'pdf',
+    name: 'Report.pdf',
+    parentId: folder.id,
+    blob: new Blob(['sealed']),
+  });
+  render(<Screen item={item} />);
+  return screen.findByLabelText('Password');
+}
+
 const arrange = async () => {
   await screen.findByTestId('viewer');
   press('Pages');
@@ -130,28 +197,14 @@ describe('opening', () => {
   it('shows the tools of a file that can be changed', async () => {
     await show(fakeDoc(3));
     await screen.findByTestId('viewer');
-    expect(tools()).toEqual(['Find', 'Pages', 'Compress', 'Resize pages', 'Save as images']);
+    expect(tools()).toEqual(VIEW_TOOLS);
     expect(screen.getByRole('button', { name: 'Page 1 of 3. Go to page' }).textContent).toBe(
       '1 / 3',
     );
   });
 
   it('asks for the password, says when it is wrong, and opens with the right one', async () => {
-    engine.open.mockImplementation(async (_blob: Blob, password?: string) => {
-      if (!password) throw new PdfError('password');
-      if (password !== 'letmein') throw new PdfError('wrong-password');
-      return fakeDoc(2, { encrypted: true, readOnly: 'protected' });
-    });
-    const folder = await createItem({ kind: 'folder', name: 'Work' });
-    const item = await createItem({
-      kind: 'pdf',
-      name: 'Report.pdf',
-      parentId: folder.id,
-      blob: new Blob(['sealed']),
-    });
-    render(<PdfScreen item={item} />);
-
-    const field = await screen.findByLabelText('Password');
+    const field = await sealed();
     expect(screen.getByText('This PDF needs its password.')).toBeTruthy();
     expect(screen.getByRole('button', { name: 'Open' })).toHaveProperty('disabled', true);
 
@@ -168,6 +221,38 @@ describe('opening', () => {
     // Opened, and still not to be rewritten.
     expect(tools()).toEqual(['Find']);
     expect(screen.getByText('Protected. View only.')).toBeTruthy();
+  });
+
+  it('tries the same wrong password again, and still takes the right one after', async () => {
+    const field = await sealed();
+    fireEvent.change(field, { target: { value: 'nope' } });
+    press('Open');
+    await screen.findByText('Wrong password.');
+
+    press('Open');
+    await waitFor(() => expect(engine.open).toHaveBeenCalledTimes(3));
+    // Answered again, and ready for another.
+    await screen.findByText('Wrong password.');
+    expect(screen.getByRole('button', { name: 'Open' })).toHaveProperty('disabled', false);
+
+    fireEvent.change(field, { target: { value: 'letmein' } });
+    press('Open');
+    await screen.findByTestId('viewer');
+  });
+
+  it('opens other bytes afresh, with nothing of what was arranged from the old', async () => {
+    const before = fakeDoc(3);
+    const { item, view } = await show(before);
+    await arrange();
+    fireEvent.click(tile(1));
+    press('Delete');
+
+    engine.open.mockResolvedValue(fakeDoc(5));
+    view.rerender(<Screen item={{ ...item, size: item.size + 1 }} />);
+    await screen.findByRole('button', { name: 'Page 1 of 5. Go to page' });
+    expect(engine.open).toHaveBeenCalledTimes(2);
+    expect(before.destroy).toHaveBeenCalled();
+    expect(tools()).toEqual(VIEW_TOOLS);
   });
 
   it.each([
@@ -214,8 +299,8 @@ describe('arranging pages', () => {
     expect(tools('Page tools')).toEqual([
       'Pages',
       'Rotate',
-      'Delete',
       'Split',
+      'Delete',
       'Move earlier',
       'Move later',
     ]);
@@ -265,14 +350,16 @@ describe('arranging pages', () => {
     await arrange();
 
     fireEvent.keyDown(tile(1), { key: 'r' });
-    expect(tile(1).getAttribute('aria-label')).toBe('Page 1, turned 90°');
+    expect(tile(1).getAttribute('aria-label')).toBe('Page 1 of 3, turned 90°');
     fireEvent.keyDown(tile(1), { key: 'a', ctrlKey: true });
     expect(screen.getByText('3 of 3 selected')).toBeTruthy();
     fireEvent.keyDown(tile(1), { key: 'Delete' });
     expect(screen.getByText('No pages left.')).toBeTruthy();
     expect(screen.getByRole('button', { name: 'Save' })).toHaveProperty('disabled', true);
 
-    press('Undo');
+    // Offered where the pages were, as well as in the top bar.
+    const empty = within(screen.getByText('No pages left.').parentElement!);
+    fireEvent.click(empty.getByRole('button', { name: 'Undo' }));
     expect(screen.getByText(/3 of 3 selected|3 pages/)).toBeTruthy();
   });
 
@@ -307,8 +394,118 @@ describe('arranging pages', () => {
 
     press('Save');
     await screen.findByText('PDF too large for this device.');
+    // Nothing is said of the file itself, and the changes are still there to save.
+    expect(screen.getByRole('button', { name: 'Save' })).toHaveProperty('disabled', false);
+    press('Undo');
     press('Pages');
     expect(tools()).toContain('Compress');
+  });
+
+  it('writes once however Save is pressed, and holds the pages still meanwhile', async () => {
+    const written = deferred<Blob>();
+    engine.assemble.mockReturnValue(written.promise);
+    const { folder } = await show(fakeDoc(3));
+    await arrange();
+    fireEvent.click(tile(1));
+    press('Rotate');
+
+    const save = screen.getByRole('button', { name: 'Save' });
+    // Twice before the screen has drawn the first.
+    act(() => {
+      fireEvent.click(save);
+      fireEvent.click(save);
+    });
+    expect(engine.assemble).toHaveBeenCalledTimes(1);
+
+    for (const name of ['Rotate', 'Split', 'Delete', 'Undo']) {
+      expect(screen.getByRole('button', { name }).getAttribute('aria-disabled')).toBe('true');
+    }
+    press('Delete');
+    press('Undo');
+    fireEvent.keyDown(tile(1), { key: 'Delete' });
+    fireEvent.keyDown(window, { key: 'z', ctrlKey: true });
+    expect(screen.getByText('1 of 3 selected')).toBeTruthy();
+    expect(tile(1).getAttribute('aria-label')).toBe('Page 1 of 3, turned 90°');
+
+    await act(async () => written.resolve(new Blob(['arranged'])));
+    await waitFor(async () =>
+      expect(await names(folder)).toEqual(['Report (edited).pdf', 'Report.pdf']),
+    );
+    expect(engine.assemble).toHaveBeenCalledTimes(1);
+  });
+
+  it('offers Move earlier only when it would move something', async () => {
+    await show(fakeDoc(4));
+    await arrange();
+    const earlier = () => screen.getByRole('button', { name: 'Move earlier' });
+    fireEvent.click(tile(1));
+    fireEvent.click(tile(2));
+    expect(earlier().getAttribute('aria-disabled')).toBe('true');
+
+    // Pages 1 and 3: the third comes up beside the first.
+    fireEvent.click(tile(2));
+    fireEvent.click(tile(3));
+    expect(earlier().getAttribute('aria-disabled')).toBeNull();
+    press('Move earlier');
+    expect(screen.getByRole('status').textContent).toBe('Moved');
+    expect([1, 2, 3, 4].map((page) => tile(page).getAttribute('aria-pressed'))).toEqual([
+      'true',
+      'true',
+      'false',
+      'false',
+    ]);
+    expect(earlier().getAttribute('aria-disabled')).toBe('true');
+  });
+
+  it('closes what is nearest first: the selection, then the arranging', async () => {
+    await show(fakeDoc(3));
+    await arrange();
+    fireEvent.click(tile(2));
+    // Wherever focus is.
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(screen.getByText('3 pages')).toBeTruthy();
+    expect(screen.getByRole('toolbar', { name: 'Page tools' })).toBeTruthy();
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(screen.queryByRole('toolbar', { name: 'Page tools' })).toBeNull();
+  });
+
+  it('goes Back the same way, and out of the search before it leaves', async () => {
+    await show(fakeDoc(3));
+    await arrange();
+    fireEvent.click(tile(2));
+    act(() => void dismissTop());
+    expect(screen.getByText('3 pages')).toBeTruthy();
+    act(() => void dismissTop());
+    expect(tools()).toEqual(VIEW_TOOLS);
+
+    press('Find');
+    act(() => void dismissTop());
+    expect(screen.queryByRole('search')).toBeNull();
+    // Nothing left to close: Back leaves.
+    expect(dismissTop()).toBe(false);
+  });
+
+  it('keeps focus on the tool that changed the bar', async () => {
+    await show(fakeDoc(3));
+    await arrange();
+    const tool = (bar: string, name: string) =>
+      within(screen.getByRole('toolbar', { name: bar })).getByRole('button', { name });
+    expect(document.activeElement).toBe(tool('Page tools', 'Pages'));
+    press('Pages');
+    expect(document.activeElement).toBe(tool('PDF tools', 'Pages'));
+
+    press('Find');
+    fireEvent.keyDown(screen.getByRole('textbox', { name: 'Find in document' }), {
+      key: 'Escape',
+    });
+    expect(document.activeElement).toBe(tool('PDF tools', 'Find'));
+
+    // With changes waiting, the way back to them is where the tool was.
+    press('Pages');
+    fireEvent.click(tile(1));
+    press('Rotate');
+    press('Pages');
+    expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Pages' }));
   });
 
   it('leaves arranging with Escape', async () => {
@@ -317,6 +514,155 @@ describe('arranging pages', () => {
     fireEvent.keyDown(window, { key: 'Escape' });
     expect(screen.queryByRole('toolbar', { name: 'Page tools' })).toBeNull();
     expect(tools()).toContain('Pages');
+  });
+});
+
+describe('unsaved page changes', () => {
+  async function changed(pages = 3) {
+    const shown = await show(fakeDoc(pages));
+    render(<ItemSheet />);
+    await arrange();
+    fireEvent.click(tile(1));
+    press('Delete');
+    return shown;
+  }
+
+  it('leave the viewer only Find and the way back to them', async () => {
+    await changed();
+    press('Pages');
+    expect(tools()).toEqual(['Find']);
+    expect(screen.getByText('Unsaved page changes')).toBeTruthy();
+    // Nothing that would work on the file as it was.
+    for (const name of ['Compress', 'Resize pages', 'Save as images']) {
+      expect(screen.queryByRole('button', { name })).toBeNull();
+    }
+
+    press('Pages');
+    expect(screen.getByRole('toolbar', { name: 'Page tools' })).toBeTruthy();
+    expect(screen.getByText('2 pages')).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Save' })).toHaveProperty('disabled', false);
+  });
+
+  it('keep the file\u2019s own menu from handing on the file as it was, in either mode', async () => {
+    const { item } = await show(fakeDoc(3));
+    render(<ItemSheet />);
+    await arrange();
+    const whole = menu(item);
+    expect(whole.rows).toEqual(expect.arrayContaining(HANDS_ON));
+    expect(whole.text).not.toContain('Unsaved');
+
+    fireEvent.click(tile(1));
+    press('Delete');
+    for (const mode of ['pages', 'view']) {
+      const { rows, text } = menu(item);
+      expect([mode, rows]).toEqual([mode, ['Rename', 'Move', 'Pin', 'Delete']]);
+      expect(text).toContain('Unsaved page changes. Save them to share or export.');
+      press('Pages');
+    }
+  });
+
+  it.each([
+    ['Undo', 1],
+    ['Reset', 2],
+  ] as const)('give everything back once %s leaves none', async (how, steps) => {
+    const { item } = await show(fakeDoc(3));
+    render(<ItemSheet />);
+    await arrange();
+    fireEvent.click(tile(1));
+    for (let i = 0; i < steps; i++) press('Rotate');
+    expect(menu(item).rows).not.toContain('Share');
+
+    press(how);
+    expect(menu(item).rows).toEqual(expect.arrayContaining(HANDS_ON));
+    press('Pages');
+    expect(tools()).toEqual(VIEW_TOOLS);
+    expect(screen.queryByText('Unsaved page changes')).toBeNull();
+  });
+
+  it('give everything back once they are saved', async () => {
+    const { folder, item, view } = await changed();
+    press('Save');
+    await waitFor(async () => expect(await names(folder)).toHaveLength(2));
+    const created = (await listChildren(folder.id))[0]!;
+    await waitFor(() => expect(location.pathname).toBe(`/open/${created.id}`));
+    // The screen of the new file takes this one's place.
+    view.unmount();
+    expect(menu(created).rows).toEqual(expect.arrayContaining(HANDS_ON));
+    expect(menu(item).rows).toEqual(expect.arrayContaining(HANDS_ON));
+  });
+});
+
+describe('leaving', () => {
+  async function turned() {
+    const shown = await show(fakeDoc(3));
+    await arrange();
+    fireEvent.click(tile(1));
+    press('Delete');
+    return shown;
+  }
+
+  it('says that unsaved changes were discarded, and Undo brings them back', async () => {
+    const { item, view } = await turned();
+    view.unmount();
+    await waitFor(() => expect(said()?.message).toBe('Edits discarded'));
+    expect(said()!.action!.label).toBe('Undo');
+
+    act(() => said()!.action!.run());
+    expect(location.pathname).toBe(`/open/${item.id}`);
+    render(<Screen item={item} />);
+    // Where they were made, as they were, with the same step to take back.
+    await waitFor(() => tile(1));
+    expect(screen.getByText('2 pages')).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Save' })).toHaveProperty('disabled', false);
+    press('Undo');
+    expect(screen.getByText('3 pages')).toBeTruthy();
+  });
+
+  it('says nothing when there was nothing unsaved', async () => {
+    const { view } = await turned();
+    press('Undo');
+    view.unmount();
+    await settle();
+    expect(said()).toBeNull();
+  });
+
+  it('says only that the file was saved, after a save', async () => {
+    const { view } = await turned();
+    press('Save');
+    await waitFor(() => expect(said()?.message).toBe('Saved'));
+    view.unmount();
+    await settle();
+    expect(said()!.message).toBe('Saved');
+  });
+
+  it('says only that the file was saved when it is left while it saves', async () => {
+    const written = deferred<Blob>();
+    engine.assemble.mockReturnValue(written.promise);
+    const { folder, view } = await turned();
+    press('Save');
+    view.unmount();
+    await settle();
+    expect(said()).toBeNull();
+
+    written.resolve(new Blob(['arranged']));
+    await waitFor(() => expect(said()?.message).toBe('Saved'));
+    await settle();
+    expect(said()!.message).toBe('Saved');
+    expect(await names(folder)).toEqual(['Report (edited).pdf', 'Report.pdf']);
+    // Whoever left stays where they went.
+    expect(location.pathname).toBe('/');
+  });
+
+  it('says the changes were discarded when that save fails', async () => {
+    const written = deferred<Blob>();
+    engine.assemble.mockReturnValue(written.promise);
+    const { folder, view } = await turned();
+    press('Save');
+    view.unmount();
+    written.reject(new Error('no room'));
+    await waitFor(() => expect(said()?.message).toBe('Edits discarded'));
+    expect(said()!.action!.label).toBe('Undo');
+    expect(await names(folder)).toEqual(['Report.pdf']);
   });
 });
 
@@ -375,6 +721,17 @@ describe('find', () => {
     await open();
     look('okapi');
     await waitFor(() => expect(status()).toBe('2 / 4'));
+  });
+
+  it('asks for the only match again', async () => {
+    await open();
+    look('last');
+    await waitFor(() => expect(status()).toBe('1 / 1'));
+    const asked = () => Number(screen.getByTestId('viewer').dataset.asked);
+    const before = asked();
+    fireEvent.keyDown(field(), { key: 'Enter' });
+    expect(status()).toBe('1 / 1');
+    expect(asked()).toBe(before + 1);
   });
 
   it('says when there is none', async () => {

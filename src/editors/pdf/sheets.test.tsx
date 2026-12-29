@@ -1,5 +1,5 @@
 import 'fake-indexeddb/auto';
-import { cleanup, fireEvent, render, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, waitFor, within } from '@testing-library/react';
 import { Blob as NodeBlob } from 'node:buffer';
 import { useState, type ReactNode } from 'react';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -146,6 +146,38 @@ describe('CompressSheet', () => {
     await waitFor(() => expect(platform.saveFile).toHaveBeenCalled());
     expect(platform.saveFile.mock.calls[0]![1]).toBe('Report (compressed).pdf');
     expect(await names(folder)).toEqual(['Report.pdf']);
+  });
+
+  it('waits for the size when Save is pressed early, and saves what is smaller', async () => {
+    let finish!: (made: { blob: Blob; changed: boolean }) => void;
+    engine.compress.mockReturnValue(new Promise((resolve) => (finish = resolve)));
+    const { folder } = await open();
+    await waitFor(() => expect(engine.compress).toHaveBeenCalled());
+
+    press('Save');
+    expect(await names(folder)).toEqual(['Report.pdf']);
+    await act(async () => finish(smaller(20)));
+    await waitFor(async () =>
+      expect(await names(folder)).toEqual(['Report (compressed).pdf', 'Report.pdf']),
+    );
+    expect(await bytes((await listChildren(folder.id))[0]!)).toBe('x'.repeat(20));
+  });
+
+  it('saves nothing under that name when what Save waited for is no smaller', async () => {
+    let finish!: (made: { blob: Blob; changed: boolean }) => void;
+    engine.compress.mockReturnValue(new Promise((resolve) => (finish = resolve)));
+    const { folder, blob } = await open();
+    await waitFor(() => expect(engine.compress).toHaveBeenCalled());
+
+    press('Save');
+    await act(async () => finish({ blob, changed: false }));
+    await waitFor(() => expect(text()).toContain('Already as small as Light gets.'));
+    await act(() => new Promise<void>((resolve) => setTimeout(resolve, 60)));
+    expect(await names(folder)).toEqual(['Report.pdf']);
+    expect(useToast.getState().current).toBeNull();
+    expect(location.pathname).toBe('/');
+    // Said once, as what it is: not as a save that failed.
+    expect(text()).not.toContain('Could not save');
   });
 
   it('says when a level gains nothing, and offers the other', async () => {
@@ -325,7 +357,7 @@ describe('ToImagesSheet', () => {
   it('makes every page with the chosen format and resolution, named by page', async () => {
     const { folder, item } = await open();
     choose('PNG');
-    choose('300 dpi');
+    choose('Large');
     expect(text()).toContain('Page 1: 2480 × 3508');
 
     press('Save 4 images');

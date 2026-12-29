@@ -9,6 +9,7 @@ import {
   type PointerEvent,
 } from 'react';
 import Button from '../../ui/Button';
+import { COLUMN } from '../../ui/column';
 import type { PdfDocument, Size } from './engine';
 import { dropIndex, gridWindow } from './layout';
 import type { OrganiseAction, OrganiseState, Slot } from './organise';
@@ -38,6 +39,8 @@ interface Props {
 
 interface Press {
   key: number;
+  /** The tile that was pressed: the one picked up, whatever the pointer is over by then. */
+  tile: HTMLElement;
   pointer: number;
   touch: boolean;
   x: number;
@@ -59,6 +62,7 @@ interface Drag {
 export default function Organiser({ state, act, sizeOf, docOf, nameOf, busy }: Props) {
   const { pages, selected } = state;
   const scroller = useRef<HTMLDivElement>(null);
+  const column = useRef<HTMLDivElement>(null);
   const grid = useRef<HTMLDivElement>(null);
   const [view, setView] = useState({ width: 0, height: 0 });
   const [top, setTop] = useState(0);
@@ -78,8 +82,12 @@ export default function Organiser({ state, act, sizeOf, docOf, nameOf, busy }: P
   useLayoutEffect(() => {
     const element = scroller.current;
     if (!element || !window.ResizeObserver) return;
+    // The desk is as wide as the screen; the pages keep to the column on it.
     const observer = new ResizeObserver(() =>
-      setView({ width: element.clientWidth, height: element.clientHeight }),
+      setView({
+        width: column.current?.clientWidth ?? element.clientWidth,
+        height: element.clientHeight,
+      }),
     );
     observer.observe(element);
     return () => observer.disconnect();
@@ -132,17 +140,16 @@ export default function Organiser({ state, act, sizeOf, docOf, nameOf, busy }: P
     [columns, cell, row, rows, pages.length],
   );
 
-  function begin(target: HTMLElement) {
+  function begin() {
     const now = press.current;
     if (!now || now.started) return;
     now.started = true;
     try {
-      target.setPointerCapture(now.pointer);
+      now.tile.setPointerCapture(now.pointer);
     } catch {
       // The pointer is already gone: its release ends the drag.
     }
-    const source = target.querySelector('canvas');
-    ghost.current = source;
+    ghost.current = now.tile.querySelector('canvas');
     setDrag({ keys: targets(now.key), x: now.x, y: now.y, ...place(now.x, now.y) });
   }
 
@@ -157,19 +164,40 @@ export default function Organiser({ state, act, sizeOf, docOf, nameOf, busy }: P
     setDrag(null);
   }
 
+  // A press ends wherever its pointer is let go, not only over a tile: one that is never
+  // ended would pick a page up at the next move, with nothing held.
+  const ending = useRef(end);
+  useEffect(() => {
+    ending.current = end;
+  });
+  useEffect(() => {
+    const up = (event: globalThis.PointerEvent) => {
+      if (press.current?.pointer === event.pointerId) ending.current(event.type === 'pointerup');
+    };
+    const away = () => ending.current(false);
+    window.addEventListener('pointerup', up);
+    window.addEventListener('pointercancel', up);
+    window.addEventListener('blur', away);
+    return () => {
+      window.removeEventListener('pointerup', up);
+      window.removeEventListener('pointercancel', up);
+      window.removeEventListener('blur', away);
+    };
+  }, []);
+
   const onPointerDown = (event: PointerEvent<HTMLElement>, key: number) => {
     if (event.button !== 0 || busy || press.current) return;
-    const target = event.currentTarget;
     const touch = event.pointerType !== 'mouse';
     press.current = {
       key,
+      tile: event.currentTarget,
       pointer: event.pointerId,
       touch,
       x: event.clientX,
       y: event.clientY,
       started: false,
       // A finger that rests picks the page up; one that moves first is scrolling.
-      timer: touch ? setTimeout(() => begin(target), HOLD_MS) : undefined,
+      timer: touch ? setTimeout(begin, HOLD_MS) : undefined,
     };
     pointer.current = { x: event.clientX, y: event.clientY };
   };
@@ -177,6 +205,8 @@ export default function Organiser({ state, act, sizeOf, docOf, nameOf, busy }: P
   const onPointerMove = (event: PointerEvent<HTMLElement>) => {
     const now = press.current;
     if (!now || now.pointer !== event.pointerId) return;
+    // Let go where no release was heard.
+    if (!now.touch && event.buttons === 0) return end(false);
     pointer.current = { x: event.clientX, y: event.clientY };
     if (!now.started) {
       const moved = Math.hypot(event.clientX - now.x, event.clientY - now.y);
@@ -185,7 +215,7 @@ export default function Organiser({ state, act, sizeOf, docOf, nameOf, busy }: P
         return;
       }
       if (moved < 6) return;
-      begin(event.currentTarget);
+      begin();
     }
     setDrag(
       (last) =>
@@ -274,11 +304,6 @@ export default function Organiser({ state, act, sizeOf, docOf, nameOf, busy }: P
       event.preventDefault();
       return act({ type: 'selectAll' });
     }
-    if (event.key === 'Escape' && selected.size) {
-      // The selection goes first; the next Escape is for whatever is around.
-      event.stopPropagation();
-      act({ type: 'clear' });
-    }
   }
 
   const [first, last] = gridWindow(pages.length, columns, row, top - PAD, view.height, row * 2);
@@ -295,98 +320,98 @@ export default function Organiser({ state, act, sizeOf, docOf, nameOf, busy }: P
     column: drag.to - Math.min(drag.row, Math.floor(drag.to / columns)) * columns,
   };
 
-  if (!pages.length) {
-    return (
-      <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-4 p-4 text-center">
-        <p className="text-sm text-text-2">No pages left.</p>
-        <Button variant="secondary" onClick={() => act({ type: 'undo' }, 'Undone')}>
-          Undo
-        </Button>
-      </div>
-    );
-  }
-
   return (
     <div
       ref={scroller}
-      className="relative min-h-0 flex-1 overflow-y-auto overscroll-contain"
+      className="relative min-h-0 flex-1 overflow-y-auto overscroll-contain bg-(--desk)"
       onScroll={onScroll}
     >
-      <div
-        ref={grid}
-        role="group"
-        aria-label="Pages"
-        className="relative"
-        style={{ height: rows * row + 2 * PAD }}
-      >
-        {view.width > 0 &&
-          shown.map(({ slot, i }) => {
-            const on = selected.has(slot.key);
-            const from = nameOf(slot.source);
-            return (
-              <button
-                key={slot.key}
-                type="button"
-                data-key={slot.key}
-                aria-pressed={on}
-                aria-label={`Page ${i + 1}${from ? `, from ${from}` : ''}${slot.rotate ? `, turned ${slot.rotate}°` : ''}`}
-                tabIndex={slot.key === focusKey ? 0 : -1}
-                className={`pdf-tile ${moving.has(slot.key) ? 'opacity-40' : ''} ${drag ? '' : 'touch-pan-y'}`}
-                style={{
-                  width: cell,
-                  height: row,
-                  translate: `${PAD + (i % columns) * cell}px ${PAD + Math.floor(i / columns) * row}px`,
-                }}
-                onFocus={() => setFocusKey(slot.key)}
-                onKeyDown={(event) => onKeyDown(event, slot.key)}
-                onPointerDown={(event) => onPointerDown(event, slot.key)}
-                onPointerMove={onPointerMove}
-                onPointerUp={() => end(true)}
-                onPointerCancel={() => end(false)}
-                onContextMenu={(event) => event.preventDefault()}
-                onClick={(event) => {
-                  if (justDragged.current || busy) return;
-                  act({ type: event.shiftKey ? 'range' : 'toggle', key: slot.key });
-                }}
-              >
-                <span className="grid flex-1 place-items-center self-stretch">
-                  {/* The mark sits on the page's own corner, whichever way it lies. */}
-                  <span className="relative">
-                    <Thumb
-                      docOf={docOf}
-                      source={slot.source}
-                      page={slot.page}
-                      size={sizeOf(slot)}
-                      rotate={slot.rotate}
-                      width={cell - 20}
-                      height={row - LABEL - 12}
-                    />
-                    {on && (
-                      <span className="absolute -top-2 -left-2 grid size-6 place-items-center rounded-full bg-accent text-inverse-text">
-                        <Check size={14} strokeWidth={3} aria-hidden />
-                      </span>
-                    )}
-                  </span>
-                </span>
-                <span
-                  className={`h-7 text-xs leading-7 tabular-nums ${on ? 'font-semibold text-accent' : 'text-text-2'}`}
-                  aria-hidden
-                >
-                  {i + 1}
-                </span>
-              </button>
-            );
-          })}
-        {mark && (
+      <div ref={column} className={`${COLUMN} ${pages.length ? '' : 'h-full'}`}>
+        {pages.length ? (
           <div
-            aria-hidden
-            className="pointer-events-none absolute w-[3px] rounded-full bg-accent"
-            style={{
-              left: PAD + mark.column * cell - 1.5,
-              top: PAD + mark.row * row + 4,
-              height: row - LABEL - 8,
-            }}
-          />
+            ref={grid}
+            role="group"
+            aria-label="Pages"
+            className="relative"
+            style={{ height: rows * row + 2 * PAD }}
+          >
+            {view.width > 0 &&
+              shown.map(({ slot, i }) => {
+                const on = selected.has(slot.key);
+                const from = nameOf(slot.source);
+                return (
+                  <button
+                    key={slot.key}
+                    type="button"
+                    data-key={slot.key}
+                    aria-pressed={on}
+                    aria-label={`Page ${i + 1} of ${pages.length}${from ? `, from ${from}` : ''}${slot.rotate ? `, turned ${slot.rotate}°` : ''}`}
+                    tabIndex={slot.key === focusKey ? 0 : -1}
+                    className={`pdf-tile ${moving.has(slot.key) ? 'opacity-40' : ''} ${drag ? '' : 'touch-pan-y'}`}
+                    style={{
+                      width: cell,
+                      height: row,
+                      translate: `${PAD + (i % columns) * cell}px ${PAD + Math.floor(i / columns) * row}px`,
+                    }}
+                    onFocus={() => setFocusKey(slot.key)}
+                    onKeyDown={(event) => onKeyDown(event, slot.key)}
+                    onPointerDown={(event) => onPointerDown(event, slot.key)}
+                    onPointerMove={onPointerMove}
+                    onPointerUp={() => end(true)}
+                    onPointerCancel={() => end(false)}
+                    onContextMenu={(event) => event.preventDefault()}
+                    onClick={(event) => {
+                      if (justDragged.current || busy) return;
+                      act({ type: event.shiftKey ? 'range' : 'toggle', key: slot.key });
+                    }}
+                  >
+                    <span className="grid flex-1 place-items-center self-stretch">
+                      {/* The mark sits on the page's own corner, whichever way it lies. */}
+                      <span className="relative">
+                        <Thumb
+                          docOf={docOf}
+                          source={slot.source}
+                          page={slot.page}
+                          size={sizeOf(slot)}
+                          rotate={slot.rotate}
+                          width={cell - 20}
+                          height={row - LABEL - 12}
+                        />
+                        {on && (
+                          <span className="absolute -top-2 -left-2 grid size-6 place-items-center rounded-full bg-accent text-inverse-text">
+                            <Check size={14} strokeWidth={3} aria-hidden />
+                          </span>
+                        )}
+                      </span>
+                    </span>
+                    <span
+                      className={`h-7 text-xs leading-7 tabular-nums ${on ? 'font-semibold text-accent' : 'text-text-2'}`}
+                      aria-hidden
+                    >
+                      {i + 1}
+                    </span>
+                  </button>
+                );
+              })}
+            {mark && (
+              <div
+                aria-hidden
+                className="pointer-events-none absolute w-[3px] rounded-full bg-accent"
+                style={{
+                  left: PAD + mark.column * cell - 1.5,
+                  top: PAD + mark.row * row + 4,
+                  height: row - LABEL - 8,
+                }}
+              />
+            )}
+          </div>
+        ) : (
+          <div className="flex h-full flex-col items-center justify-center gap-4 p-4 text-center">
+            <p className="text-sm text-text-2">No pages left.</p>
+            <Button variant="secondary" onClick={() => act({ type: 'undo' }, 'Undone')}>
+              Undo
+            </Button>
+          </div>
         )}
       </div>
       {drag && (

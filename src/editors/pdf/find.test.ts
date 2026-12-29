@@ -35,6 +35,49 @@ describe('fold', () => {
   });
 });
 
+describe('what does not tell words apart', () => {
+  it('finds a Greek word that ends in sigma, in capitals or not', () => {
+    expect(fold('ΟΔΟΣ')).toBe(fold('οδός'));
+    const index = indexPage([item('Η ΟΔΟΣ ΣΟΦΟΚΛΕΟΥΣ', 0, 0)]);
+    expect(findIn(index, fold('οδός'))).toHaveLength(1);
+    expect(findIn(index, fold('Σοφοκλέους'))).toHaveLength(1);
+    expect(findIn(indexPage([item('η οδός', 0, 0)]), fold('ΟΔΟΣ'))).toHaveLength(1);
+  });
+
+  it('reads past the tatweel that stretches an Arabic word, and the soft hyphen', () => {
+    expect(fold('عـــربي')).toBe('عربي');
+    expect(findIn(indexPage([item('نص عـــربي', 0, 0)]), fold('عربي'))).toHaveLength(1);
+    expect(fold('co\u00adoperate')).toBe('cooperate');
+  });
+
+  it('finds a word hyphenated across a line end as one word', () => {
+    const index = indexPage([
+      item('an exam-', 0, 0, { endOfLine: true }),
+      item('ple of it', 0, 14),
+    ]);
+    expect(index.text).toBe('an example of it');
+    const [hit] = findIn(index, 'example');
+    // Both halves are marked; the hyphen is not part of the match.
+    expect(hitParts(index, hit!)).toEqual([
+      { item: 0, from: 3, to: 7 },
+      { item: 1, from: 0, to: 3 },
+    ]);
+  });
+
+  it('keeps a hyphen that is not a line break, or is not inside a word', () => {
+    // On one line.
+    expect(indexPage([item('well-', 0, 0), item('known', 30, 0)]).text).toBe('well-known');
+    // Before a capital: a range or a name, not a broken word.
+    expect(indexPage([item('Anglo-', 0, 0, { endOfLine: true }), item('Saxon', 0, 14)]).text).toBe(
+      'anglo- saxon',
+    );
+    // A dash on its own.
+    expect(indexPage([item('this -', 0, 0, { endOfLine: true }), item('that', 0, 14)]).text).toBe(
+      'this - that',
+    );
+  });
+});
+
 describe('right-to-left lines, their items in reading order', () => {
   const rtl = (text: string, x: number, width: number, more: Partial<TextItem> = {}) =>
     item(text, x, 0, { width, dir: 'rtl', ...more });

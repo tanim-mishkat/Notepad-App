@@ -1,6 +1,7 @@
 // The choices of the output sheet and of a batch, and what they mean to the engine. Pure.
 import { baseName, kindFromFile } from '../../db/kinds';
 import type { OutFormat, Output, Result } from './engine';
+import { withoutMark } from '../names';
 
 export interface OutputOptions {
   format: OutFormat;
@@ -80,7 +81,6 @@ export function toOutput(options: OutputOptions): Output | null {
   return Number.isNaN(maxBytes) ? null : { format, maxBytes };
 }
 
-const EDITED = / \(edited\)(?: \d+)?$/;
 const extension = (format: OutFormat) => (format === 'jpeg' ? 'jpg' : format);
 /** JPEG under its rarer names. */
 const ALSO_IMAGE = /\.(jfif|jpe)$/i;
@@ -90,7 +90,7 @@ const stemOf = (name: string) =>
 
 /** `photo.png` becomes `photo (edited).jpg`; the folder makes it unique. */
 export const editedName = (name: string, format: OutFormat): string =>
-  `${stemOf(name).replace(EDITED, '')} (edited).${extension(format)}`;
+  `${withoutMark(stemOf(name), ['edited'])} (edited).${extension(format)}`;
 
 /** The name of a picture that was only converted or compressed: its own, in the new format. */
 export const convertedName = (name: string, format: OutFormat): string =>

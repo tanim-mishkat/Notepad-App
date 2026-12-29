@@ -92,6 +92,20 @@ export function partBox(
   };
 }
 
+/**
+ * The stretch of a run's text that a range covers. A range may end just before a run
+ * without being in it (a triple click ends at the start of the next line): that is none of it.
+ */
+function within(range: Range, text: Node, length: number): [number, number] {
+  // Where the range begins and ends, seen from the two ends of the text: -1 is before it.
+  const startsAfterStart = range.comparePoint(text, 0) < 0;
+  const endsBeforeEnd = range.comparePoint(text, length) > 0;
+  return [
+    !startsAfterStart ? 0 : range.startContainer === text ? range.startOffset : length,
+    !endsBeforeEnd ? length : range.endContainer === text ? range.endOffset : 0,
+  ];
+}
+
 /** The runs of each page's text layer in the document, for copying a selection out of it. */
 export const layerItems = new WeakMap<Element, TextItem[]>();
 
@@ -112,8 +126,7 @@ export function selectedText(root: Element, selection: Selection | null): string
       const item = items[Number(span.dataset.i)];
       const node = span.firstChild;
       if (!item || !node) continue;
-      const from = range.startContainer === node ? range.startOffset : 0;
-      const to = range.endContainer === node ? range.endOffset : item.text.length;
+      const [from, to] = within(range, node, item.text.length);
       if (to > from) runs.push({ item, text: item.text.slice(from, to) });
     }
     if (runs.length) pages.push(joinRuns(runs));

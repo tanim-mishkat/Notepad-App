@@ -39,6 +39,15 @@ describe('organiseReducer', () => {
     expect(shape(later).map((s) => s[2])).toEqual(['0', '2', '4', '1', '3']);
     const first = run(five, { type: 'nudge', keys: [0, 1], by: -1 });
     expect(first).toBe(five);
+    expect(run(five, { type: 'nudge', keys: [3, 4], by: 1 })).toBe(five);
+  });
+
+  it('gathers a scattered selection at the end it cannot go past', () => {
+    // Pages 1 and 3 moved earlier: nowhere to go, but they come together at the start.
+    const earlier = run(five, { type: 'nudge', keys: [0, 2], by: -1 });
+    expect(shape(earlier).map((s) => s[2])).toEqual(['0', '2', '1', '3', '4']);
+    const later = run(five, { type: 'nudge', keys: [2, 4], by: 1 });
+    expect(shape(later).map((s) => s[2])).toEqual(['0', '1', '3', '2', '4']);
   });
 
   it('turns pages a quarter at a time, back to where they were after four', () => {
@@ -173,8 +182,8 @@ describe('organiseReducer', () => {
           const by = next() < 0.5 ? 1 : -1;
           state = run(state, { type: 'nudge', keys: some, by });
           const at = model.flatMap((slot, i) => (some.includes(slot.key) ? [i] : []));
-          const to = by < 0 ? at[0]! - 1 : at.at(-1)! + 2;
-          if (at.length && to >= 0 && to <= model.length) {
+          const to = by < 0 ? Math.max(0, at[0]! - 1) : Math.min(model.length, at.at(-1)! + 2);
+          if (at.length) {
             const before = model.slice(0, to).filter((slot) => !some.includes(slot.key)).length;
             const rest = model.filter((slot) => !some.includes(slot.key));
             rest.splice(before, 0, ...model.filter((slot) => some.includes(slot.key)));

@@ -5,7 +5,9 @@ import { createItem, getItem, listChildren, type Item } from '../db';
 import { ImageError } from '../editors/image/engine/types';
 import { PdfError } from '../editors/pdf/engine/types';
 import { useToast } from '../ui/toast';
+import { exportActions } from './itemActions';
 import ItemSheet from './ItemSheet';
+import { setPending } from './pending';
 import { openSheet, useItemSheet } from './sheetStore';
 import type * as Registry from '../convert/registry';
 
@@ -151,6 +153,34 @@ describe('Export', () => {
     expect(row('Save copy')).not.toBeNull();
     expect(row('Export')).toBeNull();
     expect(row('Save as note')).toBeNull();
+  });
+});
+
+describe('a file with changes not yet saved on its screen', () => {
+  const HANDS_ON = ['Duplicate', 'Share', 'Save copy', 'Export', 'Save as note'];
+
+  it('is not handed on as it is stored, and says why', async () => {
+    const { doc } = await word();
+    setPending(doc.id, 'Unsaved page changes');
+    menu(doc);
+    for (const name of HANDS_ON) expect([name, row(name)]).toEqual([name, null]);
+    for (const name of ['Rename', 'Move', 'Pin', 'Delete']) expect(row(name)).not.toBeNull();
+    expect(screen.getByText('Unsaved page changes. Save them to share or export.')).toBeTruthy();
+    // Nor by the formats it could be exported as.
+    expect(exportActions(doc, true)).toEqual([]);
+    expect(exportActions(doc).map(({ label }) => label)).toEqual(['Markdown']);
+
+    act(() => setPending(doc.id, undefined));
+    for (const name of HANDS_ON) expect(row(name)).not.toBeNull();
+    expect(screen.queryByText(/Unsaved page changes/)).toBeNull();
+  });
+
+  it('leaves every other file as it was', async () => {
+    const { doc } = await word();
+    setPending('another', 'Unsaved page changes');
+    menu(doc);
+    for (const name of HANDS_ON) expect(row(name)).not.toBeNull();
+    setPending('another', undefined);
   });
 });
 

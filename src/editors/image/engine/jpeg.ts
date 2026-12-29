@@ -47,6 +47,46 @@ function scanEnd(bytes: Uint8Array, at: number): number {
   return bytes.length;
 }
 
+interface Segment {
+  marker: number;
+  /** Where its `FF` is, where it ends, and where the data after a scan header ends. */
+  at: number;
+  end: number;
+  next: number;
+  /** Bytes that belong to no segment came before it. */
+  stray: boolean;
+}
+
+/** The segments of a JPEG in order, over stray bytes and up to where it is cut off. */
+function* segments(bytes: Uint8Array): Generator<Segment> {
+  let from = 2;
+  for (;;) {
+    const at = bytes.indexOf(0xff, from);
+    if (at < 0 || at + 1 >= bytes.length) return;
+    const marker = bytes[at + 1];
+    const stray = at !== from;
+    // Padding.
+    if (marker === 0xff) {
+      from = at + 1;
+      continue;
+    }
+    if (marker === 0xd9) {
+      yield { marker, at, end: at + 2, next: at + 2, stray };
+      return;
+    }
+    const end = at + 2 + ((bytes[at + 2] << 8) | bytes[at + 3]);
+    if (!(end >= at + 4 && end <= bytes.length)) return;
+    from = marker === 0xda ? scanEnd(bytes, end) : end;
+    yield { marker, at, end, next: from, stray };
+  }
+}
+
+/** How a JPEG is coded, the `frame` of `Jpeg`; nothing if the bytes do not get that far. */
+export function jpegFrame(bytes: Uint8Array): number | undefined {
+  if (bytes[0] !== 0xff || bytes[1] !== 0xd8) return;
+  for (const { marker } of segments(bytes)) if (isFrame(marker)) return marker - 0xc0;
+}
+
 /** Huffman and arithmetic tables, scan, quantization tables, line count, restart interval. */
 const NEEDED = [0xc4, 0xcc, 0xda, 0xdb, 0xdc, 0xdd];
 
@@ -83,17 +123,11 @@ export function readJpeg(bytes: Uint8Array): Jpeg | null {
   let orientation = 1;
   // A large profile is split over several segments, in order.
   const profile: Uint8Array[] = [];
-  let at = 2;
-  while (at + 1 < bytes.length) {
-    if (bytes[at] !== 0xff) return null;
-    const marker = bytes[at + 1];
-    if (marker === 0xff) {
-      at++;
-      continue;
-    }
+  for (const { marker, at, end, next, stray } of segments(bytes)) {
+    if (stray) return null;
     if (marker === 0xd9) {
       if (!frame?.width || !frame.height) return null;
-      parts.push(bytes.subarray(at, at + 2));
+      parts.push(bytes.subarray(at, end));
       return {
         ...frame,
         orientation,
@@ -101,8 +135,6 @@ export function readJpeg(bytes: Uint8Array): Jpeg | null {
         bytes: concat(parts),
       };
     }
-    const end = at + 2 + ((bytes[at + 2] << 8) | bytes[at + 3]);
-    if (!(end >= at + 4 && end <= bytes.length)) return null;
     const segment = bytes.subarray(at, end);
     if (marker === 0xe1 && ascii(bytes, at + 4, 4) === 'Exif') orientation = orientationIn(segment);
     // After the marker and length: "ICC_PROFILE\0", a sequence number and a count.
@@ -120,12 +152,8 @@ export function readJpeg(bytes: Uint8Array): Jpeg | null {
         components: bytes[at + 9],
       };
     }
-    at = end;
-    if (marker === 0xda) {
-      const next = scanEnd(bytes, at);
-      parts.push(bytes.subarray(at, next));
-      at = next;
-    }
+    // The compressed data of a scan.
+    if (next > end) parts.push(bytes.subarray(end, next));
   }
   return null;
 }

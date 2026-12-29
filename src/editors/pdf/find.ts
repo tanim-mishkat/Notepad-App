@@ -11,23 +11,32 @@ export interface PageIndex {
   to: Int32Array;
 }
 
-// Letters a font may give for the Arabic ones a reader types: heh, yeh (twice) and kaf.
-const ARABIC: Record<string, string> = {
+// Letters that read the same: the Arabic ones a font may give for those a reader types
+// (heh, yeh twice, kaf), and the sigma that ends a Greek word.
+const SAME: Record<string, string> = {
   '\u06be': '\u0647',
   '\u06cc': '\u064a',
   '\u0649': '\u064a',
   '\u06a9': '\u0643',
+  ς: 'σ',
 };
 
-/** Without case, accents or ligatures, and with any white space as one space. */
+/**
+ * Without case, accents or ligatures, without what only stretches or breaks a word (the
+ * Arabic tatweel, the soft hyphen), and with any white space as one space.
+ */
 export function fold(text: string): string {
   return text
     .normalize('NFKD')
-    .replace(/\p{M}/gu, '')
+    .replace(/[\p{M}\u0640\u00ad]/gu, '')
     .toLowerCase()
-    .replace(/[\u06be\u06cc\u0649\u06a9]/g, (letter) => ARABIC[letter]!)
+    .replace(/[\u06be\u06cc\u0649\u06a9ς]/g, (letter) => SAME[letter]!)
     .replace(/\s+/g, ' ');
 }
+
+/** A word broken at a line's end: a letter and a hyphen, then a small letter on the next. */
+const brokenWord = (before: string, after: string) =>
+  /\p{L}[-\u2010]$/u.test(before) && /^\p{Ll}/u.test(after);
 
 export function indexPage(items: TextItem[]): PageIndex {
   let text = '';
@@ -47,7 +56,15 @@ export function indexPage(items: TextItem[]): PageIndex {
     }
   };
   items.forEach((item, index) => {
-    if (index && separator(items[index - 1]!, item)) push(' ', -1, 0, 0);
+    const before = items[index - 1];
+    const gap = before && separator(before, item);
+    if (gap === '\n' && brokenWord(before!.text, item.text)) {
+      // The hyphen is the line's, not the word's: "exam-" and "ple" are found as "example".
+      text = text.slice(0, -1);
+      run.pop();
+      from.pop();
+      to.pop();
+    } else if (gap) push(' ', -1, 0, 0);
     let at = 0;
     for (const char of item.text) {
       push(fold(char), index, at, at + char.length);

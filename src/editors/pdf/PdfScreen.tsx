@@ -8,8 +8,9 @@ import {
   LayoutGrid,
   LoaderCircle,
   Lock,
+  MoveDiagonal,
+  PencilLine,
   RotateCw,
-  Scaling,
   Scissors,
   Search,
   Shrink,
@@ -28,6 +29,7 @@ import {
   useState,
   type FormEvent,
   type KeyboardEvent,
+  type MouseEvent,
 } from 'react';
 import { createPortal } from 'react-dom';
 import { navigate } from 'wouter/use-browser-location';
@@ -37,7 +39,9 @@ import WithBlob from '../../app/WithBlob';
 import type { Item } from '../../db';
 import { exportItem, itemHref } from '../../files/actions';
 import { errorMessage } from '../../files/errors';
+import { setPending } from '../../files/pending';
 import Button from '../../ui/Button';
+import { COLUMN } from '../../ui/column';
 import { useDismissable } from '../../ui/dismiss';
 import ErrorText from '../../ui/ErrorText';
 import IconButton from '../../ui/IconButton';
@@ -49,6 +53,7 @@ import { TopBarSlot } from '../../ui/topBarSlot';
 import { useSingleFlight } from '../../ui/useSingleFlight';
 import { discardWithUndo, dropDraft, wantedDraft } from '../drafts';
 import NumberField from '../image/NumberField';
+import { blobId } from '../read';
 import AddPagesSheet, { type Added } from './AddPagesSheet';
 import CompressSheet from './CompressSheet';
 import { assemble, open as openPdf, type PdfDocument, type PdfError } from './engine';
@@ -72,11 +77,14 @@ import { editedName, mergedName, refusal, VIEW_ONLY } from './tools';
 import { useFind } from './useFind';
 import Viewer, { type ViewerHandle } from './Viewer';
 
-// From `md` the bar is one row above the pages, as on the image screen.
-const BAR =
-  'shrink-0 md:order-first md:flex md:min-h-14 md:items-center md:gap-2 md:border-b md:border-line md:px-2';
+// First in the page, so that Tab reaches it before the pages. A phone shows it last, under
+// its thumb; from `md` it is one row above the pages, as on the image screen.
+const BAR = 'order-last shrink-0 md:order-none md:border-b md:border-line';
+const BAR_INNER = `${COLUMN} md:flex md:min-h-14 md:items-center md:gap-2 md:px-2`;
 const ROW = 'border-t border-line pb-[env(safe-area-inset-bottom)] md:contents';
 const STEPS: Record<string, number> = { ArrowRight: 1, ArrowLeft: -1 };
+/** What is said of an arrangement that is not saved yet, here and in the file's menu. */
+const UNSAVED = 'Unsaved page changes';
 
 /** An arrangement left unsaved, with the files its added pages come from. */
 interface Draft {
@@ -86,6 +94,8 @@ interface Draft {
 
 interface Tool {
   label: string;
+  /** One word under the icon, where the bar names its tools. */
+  word?: string;
   icon: LucideIcon;
   run: () => void;
   popup?: boolean;
@@ -93,8 +103,12 @@ interface Tool {
   off?: boolean;
 }
 
-/** One tab stop; arrows move between the tools. */
-function Toolbar({ label, tools }: { label: string; tools: Tool[] }) {
+// As tall as its bar: the focus ring is drawn inside, where nothing next to it covers it.
+const NAMED =
+  'flex h-14 min-w-0 flex-col items-center justify-center gap-0.5 rounded-xl text-text-2 -outline-offset-2 transition hover:bg-surface-2 hover:text-text active:scale-[0.97] active:bg-surface-2 aria-disabled:opacity-40 aria-pressed:text-accent';
+
+/** One tab stop; arrows move between the tools. With `named`, each says what it is. */
+function Toolbar({ label, tools, named }: { label: string; tools: Tool[]; named?: boolean }) {
   const bar = useRef<HTMLDivElement>(null);
   const [current, setCurrent] = useState(0);
   const at = Math.min(current, tools.length - 1);
@@ -114,25 +128,49 @@ function Toolbar({ label, tools }: { label: string; tools: Tool[] }) {
   }
 
   return (
-    <div ref={bar} role="toolbar" aria-label={label} onKeyDown={move} className="flex md:order-1">
-      {tools.map(({ label, icon, run, popup, pressed, off }, index) => (
-        <IconButton
-          key={label}
-          icon={icon}
-          label={label}
-          aria-haspopup={popup ? 'dialog' : undefined}
-          aria-pressed={pressed}
-          aria-disabled={off || undefined}
-          tabIndex={index === at ? 0 : -1}
-          className="aria-disabled:opacity-40 aria-pressed:bg-accent/15 aria-pressed:text-accent"
-          onFocus={() => setCurrent(index)}
-          onClick={(event) => {
+    <div
+      ref={bar}
+      role="toolbar"
+      aria-label={label}
+      onKeyDown={move}
+      // Several named tools share the bar's width; one alone is only as wide as itself.
+      className={`flex min-w-0 ${named && tools.length > 1 ? 'flex-1 md:flex-none' : ''}`}
+    >
+      {tools.map(({ label, word, icon: Icon, run, popup, pressed, off }, index) => {
+        const common = {
+          'data-tool': label,
+          'aria-haspopup': popup ? ('dialog' as const) : undefined,
+          'aria-pressed': pressed,
+          'aria-disabled': off || undefined,
+          tabIndex: index === at ? 0 : -1,
+          onFocus: () => setCurrent(index),
+          onClick: (event: MouseEvent<HTMLButtonElement>) => {
             // Safari does not focus clicked buttons; a sheet returns focus here.
             event.currentTarget.focus({ preventScroll: true });
             if (!off) run();
-          }}
-        />
-      ))}
+          },
+        };
+        return named ? (
+          <button
+            key={label}
+            type="button"
+            aria-label={label}
+            className={`${NAMED} ${tools.length > 1 ? 'flex-1 md:w-20 md:flex-none' : 'w-16'}`}
+            {...common}
+          >
+            <Icon size={22} aria-hidden />
+            <span className="max-w-full truncate text-xs leading-4">{word ?? label}</span>
+          </button>
+        ) : (
+          <IconButton
+            key={label}
+            icon={Icon}
+            label={label}
+            className="aria-disabled:opacity-40 aria-pressed:bg-accent/15 aria-pressed:text-accent"
+            {...common}
+          />
+        );
+      })}
     </div>
   );
 }
@@ -193,6 +231,8 @@ function Workspace({ item, blob, doc }: WorkspaceProps) {
   // A live region speaks only when its text changes: the same words twice differ by a space.
   const say = (text: string) => setSaid((last) => (last === text ? `${text}\u00a0` : text));
   const act = (action: OrganiseAction, done?: string) => {
+    // What is being written is not changed under the write.
+    if (saving) return;
     const next = organiseReducer(state, action);
     // What changed nothing is not announced as done.
     if (next === state) return;
@@ -208,6 +248,7 @@ function Workspace({ item, blob, doc }: WorkspaceProps) {
     state,
     added,
     here: false,
+    saving: false,
     delivered: undefined as Slot[] | undefined,
   });
   useEffect(() => {
@@ -245,6 +286,22 @@ function Workspace({ item, blob, doc }: WorkspaceProps) {
     .sort((a, b) => a - b);
   const untouched = isUntouched(state);
 
+  // The stored file is not the arrangement until it is saved: while it is not, nothing
+  // but Save may hand the file on or make another of it.
+  useEffect(() => {
+    setPending(item.id, untouched ? undefined : UNSAVED);
+    return () => setPending(item.id, undefined);
+  }, [item.id, untouched]);
+
+  /** Edits that are left behind are kept for the session, and said to be. */
+  const discard = () => {
+    const { item, blob, state, added } = latest.current;
+    void discardWithUndo(item, { state, added } satisfies Draft, blob);
+  };
+  const dropped = useRef(discard);
+  useEffect(() => {
+    dropped.current = discard;
+  });
   useEffect(() => {
     const now = latest.current;
     now.here = true;
@@ -253,16 +310,17 @@ function Workspace({ item, blob, doc }: WorkspaceProps) {
       now.here = false;
       // Development mounts twice: only a screen that stays gone was left.
       queueMicrotask(() => {
-        const { state, added, delivered } = now;
-        // What was saved as it is now was not discarded.
-        if (now.here || isUntouched(state) || delivered === state.pages) return;
-        void discardWithUndo(now.item, { state, added } satisfies Draft, now.blob);
+        const { state, delivered, saving } = now;
+        // What was saved as it is now was not discarded; a save still running says how it ends.
+        if (now.here || saving || isUntouched(state) || delivered === state.pages) return;
+        dropped.current();
       });
     };
   }, []);
 
   async function save() {
-    if (saving || untouched || !state.pages.length) return;
+    if (saving || latest.current.saving || untouched || !state.pages.length) return;
+    latest.current.saving = true;
     setSaving(true);
     setProblem('');
     const kept = state.pages;
@@ -280,50 +338,72 @@ function Workspace({ item, blob, doc }: WorkspaceProps) {
       // The result takes the place of the screen it was made on; Back still leads out of it.
       navigate(itemHref(created), { replace: true, state: history.state });
     } catch (error) {
-      if (!latest.current.here) return;
+      // Left meanwhile: the edits were not saved after all, and are not lost without a word.
+      if (!latest.current.here) return discard();
       setProblem(errorMessage(error, 'Could not save. Try again.'));
       refused(error);
     } finally {
+      latest.current.saving = false;
       if (latest.current.here) setSaving(false);
     }
   }
 
+  // Where focus goes when the bar it was in is replaced: to the tool that led there.
+  const root = useRef<HTMLDivElement>(null);
+  const focusNext = useRef<string>(undefined);
+  useEffect(() => {
+    const tool = focusNext.current;
+    if (!tool) return;
+    focusNext.current = undefined;
+    const find = (name: string) =>
+      root.current?.querySelector<HTMLElement>(`[data-tool="${name}"]`);
+    (find(tool) ?? find('Find'))?.focus({ preventScroll: true });
+  });
+
+  const closeFind = () => {
+    if (!finding) return;
+    setFinding(false);
+    setQuery('');
+    focusNext.current = 'Find';
+  };
+  const enterPages = () => {
+    closeFind();
+    setMode('pages');
+    say('Arranging pages');
+    focusNext.current = 'Pages';
+  };
   const leavePages = () => {
     setMode('view');
     say('Viewing');
+    focusNext.current = 'Pages';
   };
-  const closeFind = () => {
-    setFinding(false);
-    setQuery('');
-  };
-  // Back closes what was opened last: the search, then the arranging.
+  const none = chosen.length === 0;
+  // Back and Escape close what is nearest: a sheet (its own), the search, the selection,
+  // then the arranging; only after that do they leave.
+  const back = arranging ? (none ? leavePages : () => act({ type: 'clear' })) : closeFind;
   useDismissable(arranging, leavePages);
+  useDismissable(arranging && !none, () => act({ type: 'clear' }));
   useDismissable(finding && !arranging, closeFind);
 
+  const onKey = (event: globalThis.KeyboardEvent) => {
+    if (document.querySelector('dialog[open]')) return;
+    const typing = (event.target as HTMLElement).matches?.('input, textarea');
+    if (typing) return;
+    if (event.key === 'Escape') back();
+    if (event.key.toLowerCase() === 'z' && (event.ctrlKey || event.metaKey) && arranging) {
+      event.preventDefault();
+      act({ type: 'undo' }, 'Undone');
+    }
+  };
+  const keys = useRef(onKey);
   useEffect(() => {
-    const onKey = (event: globalThis.KeyboardEvent) => {
-      if (document.querySelector('dialog[open]')) return;
-      const typing = (event.target as HTMLElement).matches?.('input, textarea');
-      if (event.key === 'Escape' && !typing) {
-        if (arranging) setMode('view');
-        else if (finding) closeFind();
-      }
-      if (
-        event.key.toLowerCase() === 'z' &&
-        (event.ctrlKey || event.metaKey) &&
-        arranging &&
-        !typing
-      ) {
-        event.preventDefault();
-        const before = latest.current.state;
-        if (organiseReducer(before, { type: 'undo' }) === before) return;
-        dispatch({ type: 'undo' });
-        setSaid((last) => (last === 'Undone' ? 'Undone\u00a0' : 'Undone'));
-      }
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [arranging, finding]);
+    keys.current = onKey;
+  });
+  useEffect(() => {
+    const listen = (event: globalThis.KeyboardEvent) => keys.current(event);
+    window.addEventListener('keydown', listen);
+    return () => window.removeEventListener('keydown', listen);
+  }, []);
 
   const onFind = useCallback(() => {
     setMode('view');
@@ -334,7 +414,7 @@ function Workspace({ item, blob, doc }: WorkspaceProps) {
     label: 'Pages',
     icon: LayoutGrid,
     pressed: arranging,
-    run: () => (arranging ? leavePages() : (setMode('pages'), closeFind(), say('Arranging pages'))),
+    run: () => (arranging ? leavePages() : enterPages()),
   };
   const viewTools: Tool[] = [
     {
@@ -343,27 +423,40 @@ function Workspace({ item, blob, doc }: WorkspaceProps) {
       run: () => (finding ? closeFind() : setFinding(true)),
       pressed: finding,
     },
-    ...(readOnly
+    // A file that cannot be changed has no tools; one with unsaved changes has none
+    // that would work on the file as it was.
+    ...(readOnly || !untouched
       ? []
       : [
           pagesTool,
           { label: 'Compress', icon: Shrink, run: () => show('compress'), popup: true },
-          { label: 'Resize pages', icon: Scaling, run: () => show('resize'), popup: true },
-          { label: 'Save as images', icon: Images, run: () => show('images'), popup: true },
+          {
+            label: 'Resize pages',
+            word: 'Resize',
+            icon: MoveDiagonal,
+            run: () => show('resize'),
+            popup: true,
+          },
+          {
+            label: 'Save as images',
+            word: 'Images',
+            icon: Images,
+            run: () => show('images'),
+            popup: true,
+          },
         ]),
   ];
-  const none = chosen.length === 0;
   const pageTools: Tool[] = [
     pagesTool,
     ...(none
       ? [
-          { label: 'Add pages', icon: FilePlus2, run: () => show('add'), popup: true },
+          { label: 'Add pages', icon: FilePlus2, run: () => show('add'), popup: true, off: saving },
           {
             label: 'Split',
             icon: Scissors,
             run: () => show('split'),
             popup: true,
-            off: order.length < 2,
+            off: saving || order.length < 2,
           },
         ]
       : [
@@ -371,26 +464,30 @@ function Workspace({ item, blob, doc }: WorkspaceProps) {
             label: 'Rotate',
             icon: RotateCw,
             run: () => act({ type: 'rotate', keys: chosen }, 'Rotated'),
+            off: saving,
           },
+          // Split keeps the place it has with nothing selected.
+          { label: 'Split', icon: Scissors, run: () => show('split'), popup: true, off: saving },
           {
             label: 'Delete',
             icon: Trash2,
             run: () => act({ type: 'delete', keys: chosen }, 'Deleted'),
+            off: saving,
           },
-          { label: 'Split', icon: Scissors, run: () => show('split'), popup: true },
           {
             label: 'Move earlier',
             icon: ArrowLeft,
             run: () => act({ type: 'nudge', keys: chosen, by: -1 }, 'Moved'),
-            off: positions[0] === 0 && positions.at(-1) === positions.length - 1,
+            off: saving || (positions[0] === 0 && positions.at(-1) === positions.length - 1),
           },
           {
             label: 'Move later',
             icon: ArrowRight,
             run: () => act({ type: 'nudge', keys: chosen, by: 1 }, 'Moved'),
             off:
-              positions.at(-1) === order.length - 1 &&
-              positions[0] === order.length - positions.length,
+              saving ||
+              (positions.at(-1) === order.length - 1 &&
+                positions[0] === order.length - positions.length),
           },
         ]),
   ];
@@ -406,28 +503,134 @@ function Workspace({ item, blob, doc }: WorkspaceProps) {
   const all = chosen.length === order.length;
   const ReadOnlyIcon = readOnly === 'protected' ? Lock : FileWarning;
   return (
-    <div className="flex min-h-0 flex-1 flex-col">
+    <div ref={root} className="flex min-h-0 flex-1 flex-col">
       {slot &&
-        arranging &&
         createPortal(
-          <>
-            {!untouched && state.past.length > 1 && (
+          arranging ? (
+            <>
+              {!untouched && state.past.length > 1 && (
+                <IconButton
+                  icon={History}
+                  label="Reset"
+                  aria-disabled={saving || undefined}
+                  className="aria-disabled:opacity-40"
+                  onClick={() => act({ type: 'reset' }, 'Reset')}
+                />
+              )}
               <IconButton
-                icon={History}
-                label="Reset"
-                onClick={() => act({ type: 'reset' }, 'Reset')}
+                icon={Undo2}
+                label="Undo"
+                aria-disabled={saving || !state.past.length || undefined}
+                className="aria-disabled:opacity-40"
+                onClick={() => act({ type: 'undo' }, 'Undone')}
               />
-            )}
-            <IconButton
-              icon={Undo2}
-              label="Undo"
-              aria-disabled={!state.past.length || undefined}
-              className="aria-disabled:opacity-40"
-              onClick={() => act({ type: 'undo' }, 'Undone')}
-            />
-          </>,
+            </>
+          ) : (
+            <button
+              type="button"
+              aria-label={`Page ${page + 1} of ${count}. Go to page`}
+              aria-haspopup="dialog"
+              className="min-h-11 shrink-0 rounded-xl px-3 text-sm text-text-2 tabular-nums hover:bg-surface-2 active:bg-surface-2"
+              onClick={(event) => {
+                event.currentTarget.focus({ preventScroll: true });
+                setJump(String(page + 1));
+                show('jump');
+              }}
+            >
+              {page + 1} / {count}
+            </button>
+          ),
           slot,
         )}
+
+      <div className={BAR}>
+        <div className={BAR_INNER}>
+          {arranging ? (
+            <>
+              <div className="flex min-h-10 items-center gap-2 pr-2 pl-4 md:order-2 md:ml-auto md:px-0">
+                {problem ? (
+                  <ErrorText className="flex-1">{problem}</ErrorText>
+                ) : (
+                  <p className="flex-1 truncate text-sm text-text-2 tabular-nums">
+                    {none
+                      ? `${order.length} ${order.length === 1 ? 'page' : 'pages'}`
+                      : `${chosen.length} of ${order.length} selected`}
+                  </p>
+                )}
+                {order.length > 0 && (
+                  <Button
+                    variant="ghost"
+                    className="min-h-10 px-3 text-text"
+                    onClick={() => act({ type: all ? 'clear' : 'selectAll' })}
+                  >
+                    {all ? 'Clear' : 'Select all'}
+                  </Button>
+                )}
+              </div>
+              <div className={`${ROW} flex h-14 items-center gap-2 px-2`}>
+                <Toolbar label="Page tools" tools={pageTools} />
+                <Button
+                  className="ml-auto px-4 md:order-3 md:ml-0 md:px-5"
+                  disabled={untouched || !order.length}
+                  loading={saving}
+                  onClick={save}
+                >
+                  Save
+                </Button>
+              </div>
+            </>
+          ) : (
+            <div className={`${ROW} flex h-14 items-center gap-2 px-2`}>
+              <Toolbar label="PDF tools" tools={viewTools} named />
+              {readOnly ? (
+                <p className="flex min-w-0 flex-1 items-center gap-1.5 text-sm text-text-2">
+                  <ReadOnlyIcon size={16} className="shrink-0" aria-hidden />
+                  <span className="truncate">{VIEW_ONLY[readOnly]}</span>
+                </p>
+              ) : (
+                !untouched && (
+                  <>
+                    <p className="flex min-w-0 flex-1 items-center gap-1.5 text-sm text-text-2">
+                      <PencilLine size={16} className="shrink-0" aria-hidden />
+                      <span className="truncate">{UNSAVED}</span>
+                    </p>
+                    {/* Where they are saved, undone or reset. */}
+                    <Button
+                      variant="secondary"
+                      data-tool="Pages"
+                      className="shrink-0 px-4"
+                      onClick={enterPages}
+                    >
+                      Pages
+                    </Button>
+                  </>
+                )
+              )}
+              <div className="hidden items-center md:ml-auto md:flex">
+                <IconButton
+                  icon={ZoomOut}
+                  label="Zoom out"
+                  onClick={() => viewer.current?.zoomBy(-1)}
+                />
+                <button
+                  type="button"
+                  aria-label={`Zoom ${Math.round(zoom * 100)}%. Reset`}
+                  title="Reset zoom"
+                  className="min-h-11 w-14 rounded-xl text-sm text-text-2 tabular-nums hover:bg-surface-2"
+                  onClick={() => viewer.current?.resetZoom()}
+                >
+                  {Math.round(zoom * 100)}%
+                </button>
+                <IconButton
+                  icon={ZoomIn}
+                  label="Zoom in"
+                  onClick={() => viewer.current?.zoomBy(1)}
+                />
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
 
       {finding && !arranging && (
         <SearchBar
@@ -450,6 +653,7 @@ function Workspace({ item, blob, doc }: WorkspaceProps) {
           active={!arranging}
           hits={finding ? find.pages : undefined}
           current={finding ? find.current : null}
+          asked={find.asked}
           onPage={setPage}
           onZoom={setZoom}
           onFind={onFind}
@@ -469,84 +673,6 @@ function Workspace({ item, blob, doc }: WorkspaceProps) {
       <p role="status" className="sr-only">
         {said}
       </p>
-
-      <div className={BAR}>
-        {arranging ? (
-          <>
-            <div className="flex min-h-10 items-center gap-2 pr-2 pl-4 md:order-2 md:ml-auto md:px-0">
-              {problem ? (
-                <ErrorText className="flex-1">{problem}</ErrorText>
-              ) : (
-                <p className="flex-1 truncate text-sm text-text-2 tabular-nums">
-                  {none
-                    ? `${order.length} ${order.length === 1 ? 'page' : 'pages'}`
-                    : `${chosen.length} of ${order.length} selected`}
-                </p>
-              )}
-              {order.length > 0 && (
-                <Button
-                  variant="ghost"
-                  className="min-h-10 px-3 text-text"
-                  onClick={() => act({ type: all ? 'clear' : 'selectAll' })}
-                >
-                  {all ? 'Clear' : 'Select all'}
-                </Button>
-              )}
-            </div>
-            <div className={`${ROW} flex h-14 items-center gap-2 px-2`}>
-              <Toolbar label="Page tools" tools={pageTools} />
-              <Button
-                className="ml-auto px-4 md:order-3 md:ml-0 md:px-5"
-                disabled={untouched || !order.length}
-                loading={saving}
-                onClick={save}
-              >
-                Save
-              </Button>
-            </div>
-          </>
-        ) : (
-          <div className={`${ROW} flex h-14 items-center gap-2 px-2`}>
-            <Toolbar label="PDF tools" tools={viewTools} />
-            {readOnly && (
-              <p className="flex min-w-0 items-center gap-1.5 text-sm text-text-2 md:order-1">
-                <ReadOnlyIcon size={16} className="shrink-0" aria-hidden />
-                <span className="truncate">{VIEW_ONLY[readOnly]}</span>
-              </p>
-            )}
-            <div className="hidden items-center md:order-2 md:ml-auto md:flex">
-              <IconButton
-                icon={ZoomOut}
-                label="Zoom out"
-                onClick={() => viewer.current?.zoomBy(-1)}
-              />
-              <button
-                type="button"
-                aria-label={`Zoom ${Math.round(zoom * 100)}%. Reset`}
-                title="Reset zoom"
-                className="min-h-11 w-14 rounded-xl text-sm text-text-2 tabular-nums hover:bg-surface-2"
-                onClick={() => viewer.current?.resetZoom()}
-              >
-                {Math.round(zoom * 100)}%
-              </button>
-              <IconButton icon={ZoomIn} label="Zoom in" onClick={() => viewer.current?.zoomBy(1)} />
-            </div>
-            <button
-              type="button"
-              aria-label={`Page ${page + 1} of ${count}. Go to page`}
-              aria-haspopup="dialog"
-              className="ml-auto min-h-11 shrink-0 rounded-xl px-3 text-sm text-text-2 tabular-nums hover:bg-surface-2 active:bg-surface-2 md:order-3 md:ml-0"
-              onClick={(event) => {
-                event.currentTarget.focus({ preventScroll: true });
-                setJump(String(page + 1));
-                show('jump');
-              }}
-            >
-              {page + 1} / {count}
-            </button>
-          </div>
-        )}
-      </div>
 
       <Sheet open={sheet.name === 'jump'} onClose={hide} label="Go to page">
         {sheet.seen.jump && (
@@ -701,7 +827,9 @@ type Opened =
 
 function Loader({ item, blob }: { item: Item; blob: Blob }) {
   const [state, setState] = useState<Opened>({ status: 'loading' });
-  const [attempt, setAttempt] = useState<{ password?: string; trying: boolean }>({ trying: false });
+  // A new object each try: the same password entered twice is still tried twice.
+  const [attempt, setAttempt] = useState<{ password?: string }>({});
+  const [trying, setTrying] = useState(false);
 
   useEffect(() => {
     let live = true;
@@ -720,14 +848,14 @@ function Loader({ item, blob }: { item: Item; blob: Blob }) {
             ? { status: 'locked', wrong: error.code === 'wrong-password' }
             : { status: 'failed', error },
         );
-        setAttempt((last) => ({ ...last, trying: false }));
+        setTrying(false);
       },
     );
     return () => {
       live = false;
       mine?.destroy();
     };
-  }, [blob, attempt.password]);
+  }, [blob, attempt]);
 
   if (state.status === 'loading') {
     return (
@@ -747,19 +875,25 @@ function Loader({ item, blob }: { item: Item; blob: Blob }) {
       <Locked
         item={item}
         wrong={state.wrong}
-        trying={attempt.trying}
-        onTry={(password) => setAttempt({ password, trying: true })}
+        trying={trying}
+        onTry={(password) => {
+          setTrying(true);
+          setAttempt({ password });
+        }}
       />
     );
   }
-  return <Workspace key={item.id} item={item} blob={blob} doc={state.doc} />;
+  return <Workspace item={item} blob={blob} doc={state.doc} />;
 }
 
 /** The PDF screen: the pages to read, to arrange, and the tools that make a new file of them. */
 export default function PdfScreen({ item }: { item: Item }) {
   return (
     <WithBlob item={item}>
-      {(blob) => (blob ? <Loader item={item} blob={blob} /> : <FileSummary item={item} />)}
+      {(blob) =>
+        // Other bytes are another document: nothing of the one before is kept for them.
+        blob ? <Loader key={blobId(blob)} item={item} blob={blob} /> : <FileSummary item={item} />
+      }
     </WithBlob>
   );
 }

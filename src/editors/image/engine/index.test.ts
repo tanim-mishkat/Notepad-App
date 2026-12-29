@@ -51,6 +51,30 @@ function deferred() {
   return { promise, resolve, reject };
 }
 
+/** The start of a JPEG coded as the frame marker `0xc0 + frame` says, after `padding`. */
+const jpegStart = (frame: number, padding = 0) => {
+  const comment = [0xff, 0xfe, (padding + 2) >> 8, (padding + 2) & 255, ...Array(padding).fill(32)];
+  const header = [0xff, 0xc0 + frame, 0, 11, 8, 0, 8, 0, 8, 1, 1, 0x11, 0];
+  return new Blob([new Uint8Array([0xff, 0xd8, ...(padding ? comment : []), ...header])]);
+};
+
+describe('a JPEG coded as few decoders read it', () => {
+  it.each([3, 5, 9, 11])('of frame type %d is refused before anything loads it', async (frame) => {
+    const refused = { code: 'unreadable', message: 'Could not read this image' };
+    await expect(probe(jpegStart(frame))).rejects.toMatchObject(refused);
+    await expect(processImage(jpegStart(frame), {}, jpeg)).rejects.toMatchObject(refused);
+    expect(fake.load).not.toHaveBeenCalled();
+  });
+
+  it.each([0, 1, 2])('is not one of frame type %d', async (frame) => {
+    await expect(probe(jpegStart(frame))).resolves.toMatchObject({ format: 'jpeg' });
+  });
+
+  it('is found behind more metadata than identifying a file reads', async () => {
+    await expect(probe(jpegStart(9, 65_533))).rejects.toMatchObject({ code: 'unreadable' });
+  });
+});
+
 describe('processImage without a worker', () => {
   it('goes by the content, not the name or the type', async () => {
     expect(await processImage(png(), {}, jpeg)).toBe(RESULT);

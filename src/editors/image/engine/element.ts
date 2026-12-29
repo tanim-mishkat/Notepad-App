@@ -52,6 +52,10 @@ export async function load(blob: Blob, format: InFormat): Promise<Loaded> {
     const size = svg?.size ?? { width: image.naturalWidth, height: image.naturalHeight };
     if (!size.width || !size.height) throw new Error('empty');
     const rasterize = async (region: Rect, target: Size) => {
+      // Loaded is not decoded: drawn too soon, a damaged file comes out blank.
+      await image.decode().catch(() => {
+        throw new ImageError('unreadable');
+      });
       const surface = createSurface(target);
       try {
         const x = target.width / region.width;

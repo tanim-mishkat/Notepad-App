@@ -2,6 +2,7 @@
 // canvases, decoders.
 import {
   degrees,
+  PDFArray,
   PDFDocument,
   PDFName,
   PDFRawStream,
@@ -10,6 +11,7 @@ import {
   StandardFonts,
   TextAlignment,
 } from '@cantoo/pdf-lib';
+import { processImage } from '../../src/editors/image/engine';
 import {
   applyMarks,
   assemble,
@@ -21,6 +23,7 @@ import {
   open,
   pageToImage,
   readForm,
+  resizePages,
   type Mark,
 } from '../../src/editors/pdf/engine';
 import { canvasOf, distance, encode, oriented, perPixel, read, type Box, type RGB } from './images';
@@ -205,6 +208,23 @@ const stamp = () => perPixel(40, 20, (x) => (x < 20 ? [255, 0, 0] : [0, 0, 255])
 
 const near = (check: Check, got: ArrayLike<number>, want: RGB, what: string, tolerance = 12) =>
   check(distance(got, want) <= tolerance, `${what}: ${Array.from(got).join()} not ${want.join()}`);
+
+/** The share of a picture that is not white. */
+function inkOf({
+  width,
+  height,
+  at,
+}: Pick<Awaited<ReturnType<typeof read>>, 'width' | 'height' | 'at'>) {
+  let ink = 0;
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const [r, g, b, a] = at(x, y);
+      // Clear is as blank as white.
+      if (a > 10 && (r < 245 || g < 245 || b < 245)) ink++;
+    }
+  }
+  return ink / (width * height);
+}
 
 const outcome = (job: Promise<unknown>) =>
   Promise.race([
@@ -510,44 +530,85 @@ export const pdfCases: Record<string, Case> = {
     const good = new Uint8Array(await (await photo(64, 48)).arrayBuffer());
     const at = (marker: number) =>
       good.findIndex((byte, i) => byte === marker && good[i - 1] === 0xff);
-    const coded = (marker: number) => {
-      const bytes = good.slice();
-      bytes[at(0xc0)] = marker;
-      return new Blob([bytes]);
-    };
     const after = 4 + ((good[4] << 8) | good[5]);
     const inputs = {
       'no end marker': new Blob([good.subarray(0, -2)]),
       'stray bytes': new Blob([good.subarray(0, after), new Uint8Array(2), good.subarray(after)]),
     };
     for (const [name, blob] of Object.entries(inputs)) {
-      const made = await imagesToPdf([blob], { page: 'fit' }).catch((error: Error) => error);
-      if (made instanceof Error) check(false, `${name}: ${made.message}`);
-      else check((await info(made)).pages[0].width === 64, name);
-    }
-    // Lossless and arithmetic coding, which no PDF reader is sure to know: re-encoded if the
-    // browser can read them, never embedded as they are.
-    for (const marker of [0xc3, 0xc9]) {
-      const name = `frame ${marker.toString(16)}`;
-      const made = await imagesToPdf([coded(marker)], { page: 'fit' }).catch(
+      const made = await imagesToPdf([blob], { page: 'fit' }).catch(
         (error: Error & { code?: string }) => error.code ?? error.message,
       );
-      if (typeof made === 'string') {
-        check(made === 'bad-image', `${name}: ${made}`);
-        continue;
-      }
-      const loaded = await PDFDocument.load(await made.arrayBuffer());
-      const kept = loaded.context
-        .enumerateIndirectObjects()
-        .map(([, object]) => object)
-        .filter((object): object is PDFRawStream => object instanceof PDFRawStream)
-        .filter((object) => String(object.dict.get(PDFName.of('Subtype'))) === '/Image')
-        .map((image) => image.contents);
-      const frames = kept.map((jpeg) =>
-        jpeg.find((byte, i) => jpeg[i - 1] === 0xff && byte >= 0xc0 && byte <= 0xc2),
-      );
-      check(kept.length === 1 && frames[0] !== undefined, `${name} was embedded as it is`);
+      // Refused, as WebKit does the unfinished one, or shown: it may leave the last block white.
+      if (typeof made === 'string') check(made === 'bad-image', `${name}: ${made}`);
+      else check(inkOf(await draw(made)) > 0.6, `${name}: blank`);
     }
+    // Lossless and arithmetic coding: some browsers turn these into a blank picture, so
+    // neither engine asks them.
+    for (const marker of [0xc3, 0xc9]) {
+      const bytes = good.slice();
+      bytes[at(0xc0)] = marker;
+      const coded = new Blob([bytes]);
+      const name = `frame ${marker.toString(16)}`;
+      const inPdf = await outcome(imagesToPdf([coded], { page: 'fit' }));
+      check(inPdf === 'bad-image', `${name} into a PDF: ${inPdf}`);
+      const converted = await outcome(processImage(coded, {}, { format: 'png' }));
+      check(converted === 'unreadable', `${name} converted: ${converted}`);
+    }
+  },
+
+  // What the browser cannot show in full it may show in part, or refuse; never as a blank.
+  async 'pdf from cut-off JPEGs'(check, note) {
+    // A picture that really is clear all over is no error.
+    const { canvas } = canvasOf(30, 20);
+    const clear = await encode(canvas, 'image/png');
+    const kept = await outcome(processImage(clear, {}, { format: 'png' }));
+    check(kept === 'done', `a clear PNG: ${kept}`);
+    const whole = await photo(1600, 1200);
+    const cuts = {
+      '1 byte short': whole.size - 1,
+      '2 bytes short': whole.size - 2,
+      '100 bytes short': whole.size - 100,
+      'a fifth short': Math.round(whole.size * 0.8),
+      half: Math.round(whole.size / 2),
+    };
+    const results: string[] = [];
+    for (const [name, length] of Object.entries(cuts)) {
+      const cut = whole.slice(0, length, 'image/jpeg');
+      // Cut in half, about half of the picture is left to see.
+      const least = length > whole.size * 0.7 ? 0.6 : 0.25;
+      const engines = {
+        convert: async () =>
+          read((await processImage(cut, {}, { format: 'png' })).blob).then(inkOf),
+        'to PDF': async () => inkOf(await draw(await imagesToPdf([cut], { page: 'fit' }), 0, 0.25)),
+      };
+      for (const [engine, run] of Object.entries(engines)) {
+        const ink = await run().catch((error: Error & { code?: string }) => error.code ?? '?');
+        results.push(`${name}, ${engine}: ${typeof ink === 'number' ? ink.toFixed(2) : ink}`);
+        const fine =
+          typeof ink === 'number' ? ink > least : ink === 'unreadable' || ink === 'bad-image';
+        check(fine, results.at(-1)!);
+      }
+    }
+    note(results.join('; '));
+  },
+
+  async 'pdf with a page listed twice'(check) {
+    const doc = await PDFDocument.create();
+    const font = await doc.embedFont(StandardFonts.Helvetica);
+    for (const text of ['one', 'two']) {
+      doc.addPage([200, 200]).drawText(text, { x: 40, y: 100, size: 40, font });
+    }
+    const kids = doc.catalog.Pages().lookup(PDFName.of('Kids'), PDFArray);
+    kids.push(kids.get(0));
+    doc.catalog.Pages().set(PDFName.of('Count'), doc.context.obj(3));
+    const pdf = toBlob(await doc.save());
+    const out = await resizePages(pdf, { width: 400, height: 400 });
+    const pages = (await info(out)).pages.length;
+    check(pages === 3, `${pages} pages`);
+    const [first, third] = [await draw(out, 0), await draw(out, 2)];
+    check(inkOf(first) > 0.01, 'the first page is blank');
+    check(difference(first, third).off === 0, 'the two showings differ');
   },
 
   async 'pdf compress, soft masks'(check) {
@@ -651,6 +712,8 @@ export const pdfCases: Record<string, Case> = {
     // The font gives its own form of heh for the usual one.
     const text = (await extractText(pdf)).join('\n').replace(/\u06BE/g, '\u0647');
     const phrases = [
+      'He wrote ירושלים היא עיר here',
+      'Excel و Word',
       'في القاهرة',
       'מזג האוויר נעים היום',
       'The word قلم means pen',

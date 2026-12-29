@@ -1,10 +1,11 @@
 import 'fake-indexeddb/auto';
-import { cleanup, fireEvent, render, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, waitFor, within } from '@testing-library/react';
 import { Blob as NodeBlob } from 'node:buffer';
 import { useState } from 'react';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createItem, db, getBlob, listChildren, type Item } from '../../db';
 import type * as Actions from '../../files/actions';
+import { dismissTop } from '../../ui/dismiss';
 import { useToast } from '../../ui/toast';
 import AddPagesSheet, { type Added } from './AddPagesSheet';
 import CombineSheet from './CombineSheet';
@@ -237,6 +238,31 @@ describe('AddPagesSheet', () => {
     expect(file.name).toBe('other.pdf');
     expect(await file.blob.text()).toBe('2 pages');
     expect(file.pages).toEqual([PAGE, PAGE]);
+  });
+
+  it('adds nothing once it has been put away, and closes nothing later', async () => {
+    let read!: () => void;
+    const reading = new Promise<void>((resolve) => (read = resolve));
+    const known = engine.info.getMockImplementation()!;
+    engine.info.mockImplementation(async (blob: Blob) => {
+      await reading;
+      return known(blob);
+    });
+    const { close } = await open();
+    press(/other\.pdf/);
+    await waitFor(() => expect(engine.info).toHaveBeenCalled());
+
+    // Put away while the file is still being read.
+    act(() => void dismissTop());
+    expect(close).toHaveBeenCalledTimes(1);
+    await act(async () => read());
+    await act(() => new Promise<void>((resolve) => setTimeout(resolve, 30)));
+    expect(added).not.toHaveBeenCalled();
+    expect(close).toHaveBeenCalledTimes(1);
+
+    // Asked again, it adds as before.
+    press(/other\.pdf/);
+    await waitFor(() => expect(added).toHaveBeenCalledTimes(1));
   });
 
   it('turns away a protected file by name', async () => {

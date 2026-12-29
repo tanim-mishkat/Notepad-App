@@ -1,4 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
+import { navigate } from 'wouter/use-browser-location';
+import { itemHref } from '../files/actions';
 import { toast } from '../ui/toast';
 import type { RunPhase, RunProgress, RunResult } from './run';
 
@@ -14,6 +16,15 @@ interface Options {
 
 const sayAll = ({ saved }: RunResult) =>
   toast(saved.length === 1 ? 'Saved' : `${saved.length} saved`);
+
+/** For `saved`: one file saved alone can be opened from where it is told. */
+export const sayOpen = ({ saved }: RunResult) =>
+  saved.length === 1
+    ? toast('Saved', {
+        label: 'Open',
+        run: () => navigate(itemHref(saved[0]!), { state: { inApp: true } }),
+      })
+    : toast(`${saved.length} saved`);
 
 /**
  * One run of a sheet that makes several files: its progress, its end, and what is told
