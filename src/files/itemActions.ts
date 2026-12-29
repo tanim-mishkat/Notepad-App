@@ -42,8 +42,8 @@ function targets(item: Item) {
   return targetsFor(item.kind === 'note' ? 'md' : formatOf(item.name));
 }
 
-export const exportActions = (item: Item): Action[] =>
-  targets(item).map((to) => ({
+export const exportActions = (item: Item, pending = false): Action[] =>
+  (pending ? [] : targets(item)).map((to) => ({
     label: formatLabel(to),
     kind: kindFromFile(`x.${to}`),
     onClick: () => working(() => exportAs(item.id, to)),
@@ -87,7 +87,11 @@ function trashedActions(item: Item): Action[] {
   ];
 }
 
-export function itemActions(item: Item): Action[] {
+/**
+ * What can be done with an item. With changes `pending` on its open screen, nothing that
+ * hands the stored file on is offered: it would be the file without them.
+ */
+export function itemActions(item: Item, pending = false): Action[] {
   if (item.trashedAt !== null) return trashedActions(item);
 
   // Notes can always be shared; an empty file has nothing in it. Folders cannot.
@@ -113,7 +117,9 @@ export function itemActions(item: Item): Action[] {
   return [
     { label: 'Rename', icon: Pencil, onClick: () => openSheet('rename', [item]) },
     { label: 'Move', icon: FolderInput, onClick: () => openSheet('move', [item]) },
-    { label: 'Duplicate', icon: Copy, onClick: closing(() => duplicate(item.id)) },
+    ...(pending
+      ? []
+      : [{ label: 'Duplicate', icon: Copy, onClick: closing(() => duplicate(item.id)) }]),
     {
       label: item.pinned ? 'Unpin' : 'Pin',
       icon: item.pinned ? PinOff : Pin,
@@ -123,8 +129,8 @@ export function itemActions(item: Item): Action[] {
         ),
       ),
     },
-    ...(item.kind === 'folder' ? [] : exports),
-    ...conversionActions(item),
+    ...(item.kind === 'folder' || pending ? [] : exports),
+    ...(pending ? [] : conversionActions(item)),
     {
       label: 'Delete',
       icon: Trash2,

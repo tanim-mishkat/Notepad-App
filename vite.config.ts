@@ -3,11 +3,13 @@ import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
 import { defineConfig } from 'vite';
 import { VitePWA } from 'vite-plugin-pwa';
+import { pdfjsAssets } from './vite-pdfjs-assets.ts';
 
 export default defineConfig({
   plugins: [
     react(),
     tailwindcss(),
+    pdfjsAssets(),
     VitePWA({
       // A new version waits for the next launch, so nothing reloads mid-task.
       registerType: 'prompt',
@@ -32,7 +34,12 @@ export default defineConfig({
         ],
       },
       workbox: {
-        globPatterns: ['**/*.{js,css,html,svg,png,ico,woff2,wasm}'],
+        globPatterns: [
+          // Every character map: without the one it needs, a page silently loses its CJK text.
+          '**/*.{js,css,html,svg,png,ico,woff2,wasm,icc,bcmap}',
+          // The two standard fonts pdf.js fetches by name; for the others it asks the device.
+          'pdfjs/*/standard_fonts/Foxit{Symbol,Dingbats}.pfb',
+        ],
         // Lazy tool chunks must be precached to work offline.
         maximumFileSizeToCacheInBytes: 8 * 1024 * 1024,
         navigateFallback: '/index.html',

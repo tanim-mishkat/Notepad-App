@@ -20,12 +20,11 @@ import {
   type KeyboardEvent,
 } from 'react';
 import { createPortal } from 'react-dom';
-import { navigate } from 'wouter/use-browser-location';
 import FileSummary from '../../app/FileSummary';
 import { formatBytes } from '../../app/format';
 import WithBlob from '../../app/WithBlob';
-import { getItem, type Item } from '../../db';
-import { exportItem, itemHref } from '../../files/actions';
+import type { Item } from '../../db';
+import { exportItem } from '../../files/actions';
 import Button from '../../ui/Button';
 import { useDismissable } from '../../ui/dismiss';
 import ErrorText from '../../ui/ErrorText';
@@ -33,11 +32,12 @@ import IconButton from '../../ui/IconButton';
 import KindGlyph from '../../ui/KindGlyph';
 import Segmented from '../../ui/Segmented';
 import Sheet from '../../ui/Sheet';
-import { toast } from '../../ui/toast';
 import { TopBarSlot } from '../../ui/topBarSlot';
 import { useSingleFlight } from '../../ui/useSingleFlight';
 import CropBox from './CropBox';
-import { dropDraft, leaveDraft, wantDraft, wantedDraft } from './drafts';
+import { discardWithUndo } from '../drafts';
+import { blobId } from '../read';
+import { dropDraft, wantedDraft } from './drafts';
 import {
   cropInView,
   editReducer,
@@ -51,7 +51,6 @@ import {
   viewSize,
   wholeRect,
   type EditAction,
-  type EditState,
   type Rect,
   type Size,
 } from './edits';
@@ -67,42 +66,6 @@ const dimensions = ({ width, height }: Size) => `${width} × ${height}`;
 function spoken(done: string, source: Size, before: Edits, after: Edits) {
   const size = dimensions(outputSize(source, after));
   return size === dimensions(outputSize(source, before)) ? done : `${done}, ${size}`;
-}
-
-/** Tells one picture's bytes from another's, for state that belongs to one of them. */
-const blobIds = new WeakMap<Blob, number>();
-let lastBlobId = 0;
-function blobId(blob: Blob) {
-  if (!blobIds.has(blob)) blobIds.set(blob, ++lastBlobId);
-  return blobIds.get(blob)!;
-}
-
-const isLive = (id: string) =>
-  getItem(id).then(
-    (now) => !!now && now.trashedAt === null,
-    () => false,
-  );
-
-/**
- * Edits that are left unsaved are not lost without a word: they are kept for the session,
- * and the toast brings the picture back with them.
- */
-async function leaveWith(item: Item, state: EditState, blob: Blob) {
-  const stayed = location.pathname === itemHref(item);
-  // A picture that was deleted has its own Undo.
-  if (!(await isLive(item.id))) return;
-  // Still on its page, the picture broke or was replaced: there is nothing to bring back.
-  if (stayed) return toast('Edits discarded');
-  leaveDraft(item.id, state, blob);
-  toast('Edits discarded', {
-    label: 'Undo',
-    run: () => {
-      wantDraft(item.id);
-      navigate(itemHref(item), { state: { inApp: true } });
-      // Wanted by the screen this opens only: a picture deleted meanwhile does not keep it.
-      void isLive(item.id).then((live) => live || dropDraft(item.id));
-    },
-  });
 }
 
 /** Follows an element's size. Stays at zero where nothing is laid out. */
@@ -228,7 +191,7 @@ function Editor({ item, blob, info, onBroken }: EditorProps) {
         // What was saved, exported or shared as it is now was not discarded.
         const kept = delivered && sameEdits(leaving.edits, delivered);
         if (!now.here && !kept && !isUntouched(leaving))
-          void leaveWith(now.item, leaving, now.blob);
+          void discardWithUndo(now.item, leaving, now.blob);
       });
     };
   }, []);

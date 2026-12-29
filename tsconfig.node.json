@@ -20,5 +20,10 @@
     "erasableSyntaxOnly": true,
     "noFallthroughCasesInSwitch": true
   },
-  "include": ["vite.config.ts", "capacitor.config.ts", "pwa-assets.config.ts"]
+  "include": [
+    "vite.config.ts",
+    "vite-pdfjs-assets.ts",
+    "capacitor.config.ts",
+    "pwa-assets.config.ts"
+  ]
 }

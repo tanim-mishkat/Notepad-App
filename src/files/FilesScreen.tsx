@@ -24,6 +24,8 @@ import { SORT_LABELS, useSort } from './useSort';
 
 // The image engine loads with the first batch, not with the file list.
 const BatchSheet = lazy(() => import('../editors/image/BatchSheet'));
+// Nor does the PDF engine: with the first PDF that is made here.
+const CombineSheet = lazy(() => import('../editors/pdf/CombineSheet'));
 
 export default function FilesScreen({ folderId = null }: { folderId?: string | null }) {
   const [sort, setSort] = useSort();
@@ -32,6 +34,10 @@ export default function FilesScreen({ folderId = null }: { folderId?: string | n
   const once = useSingleFlight();
   const [selection, setSelection] = useState<Set<string> | null>(null);
   const [batch, setBatch] = useState<{ open: boolean; items: Item[] }>({ open: false, items: [] });
+  const [combine, setCombine] = useState<{ open: boolean; items: Item[] }>({
+    open: false,
+    items: [],
+  });
   const path = useLiveQuery(() => getPath(folderId), [folderId]);
   const folder = useLiveQuery(
     async () => ({ item: folderId ? await getItem(folderId) : undefined }),
@@ -64,6 +70,7 @@ export default function FilesScreen({ folderId = null }: { folderId?: string | n
 
   const chosen = selection ? (items ?? []).filter((item) => selection.has(item.id)) : [];
   const images = chosen.filter((item) => item.kind === 'image');
+  const pdfs = chosen.filter((item) => item.kind === 'pdf');
   const toggle = (id: string) =>
     setSelection((current) => {
       const next = new Set(current);
@@ -141,7 +148,9 @@ export default function FilesScreen({ folderId = null }: { folderId?: string | n
         <SelectionBar
           count={chosen.length}
           images={images.length}
+          pdfs={pdfs.length}
           onConvert={() => setBatch({ open: true, items: images })}
+          onMerge={() => setCombine({ open: true, items: pdfs })}
           onMove={() => openSheet('move', chosen, { onDone: done })}
           onDelete={() => {
             void trashWithUndo(chosen.map((item) => item.id));
@@ -158,6 +167,20 @@ export default function FilesScreen({ folderId = null }: { folderId?: string | n
             open={batch.open}
             items={batch.items}
             onClose={() => setBatch((state) => ({ ...state, open: false }))}
+            onDone={done}
+            onPdf={() => {
+              setBatch((state) => ({ ...state, open: false }));
+              setCombine({ open: true, items: batch.items });
+            }}
+          />
+        </Suspense>
+      )}
+      {combine.items.length > 0 && (
+        <Suspense fallback={null}>
+          <CombineSheet
+            open={combine.open}
+            items={combine.items}
+            onClose={() => setCombine((state) => ({ ...state, open: false }))}
             onDone={done}
           />
         </Suspense>

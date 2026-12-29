@@ -4,6 +4,7 @@ import { Redirect, Route, Router, Switch, useLocation } from 'wouter';
 import ItemSheet from '../files/ItemSheet';
 import { closeSheet } from '../files/sheetStore';
 import { useFileDropGuard } from '../files/useFileDrop';
+import { COLUMN } from '../ui/column';
 import ErrorBoundary from '../ui/ErrorBoundary';
 import { aroundNav } from '../ui/navigation';
 import Toaster from '../ui/Toaster';
@@ -34,7 +35,8 @@ function Shell() {
     >
       <Nav hiddenOnPhone={onItem} />
       <main className="min-w-0 flex-1 pr-[env(safe-area-inset-right)] pl-[env(safe-area-inset-left)]">
-        <div className={`mx-auto max-w-[45rem] ${onItem ? '' : 'pb-(--tabbar)'}`}>
+        {/* An open item lays itself out: a PDF's pages may use the whole width. */}
+        <div className={onItem ? '' : `${COLUMN} pb-(--tabbar)`}>
           <ErrorBoundary resetKey={location}>
             <Suspense fallback={<div className="min-h-dvh bg-bg" />}>
               <Switch>

@@ -1,6 +1,7 @@
 // The image engine. Everything runs on the device; re-encoding drops all metadata.
 import { bitmapsOrient, load } from './element';
 import { outputSize } from './geometry';
+import { jpegFrame } from './jpeg';
 import { encodesNatively, rasterPlan, render } from './render';
 import { isAnimated as moves, sniff, SNIFF_BYTES } from './sniff';
 import {
@@ -26,6 +27,16 @@ export type { Edits, ImageErrorCode, ImageInfo, OutFormat, Output, Result } from
 /** A worker that has not started by now is given up on. */
 const READY_TIMEOUT = 10_000;
 
+/**
+ * Baseline, extended or progressive coding. Lossless and arithmetic JPEGs are refused: some
+ * browsers "decode" them to a blank picture without a word.
+ */
+async function isOrdinary(blob: Blob, head: Uint8Array) {
+  // Large metadata can push the frame past the first bytes.
+  const frame = jpegFrame(head) ?? jpegFrame(new Uint8Array(await blob.arrayBuffer()));
+  return frame === undefined || frame <= 2;
+}
+
 /** Identifies the file by content and gives it the matching type. */
 async function identify(blob: Blob): Promise<{ format: InFormat; typed: Blob; head: Uint8Array }> {
   let head: Uint8Array;
@@ -36,6 +47,7 @@ async function identify(blob: Blob): Promise<{ format: InFormat; typed: Blob; he
   }
   const format = sniff(head);
   if (!format) throw new ImageError('unreadable');
+  if (format === 'jpeg' && !(await isOrdinary(blob, head))) throw new ImageError('unreadable');
   return { format, typed: blob.slice(0, blob.size, MIME[format]), head };
 }
 
@@ -175,7 +187,8 @@ async function run(
     try {
       return await start();
     } catch (error) {
-      // Some decoders refuse a file that <img> shows: Firefox, a JPEG that opens with EXIF.
+      // Some decoders refuse a file that <img> shows: Firefox, a JPEG that opens with EXIF,
+      // Chrome, a cut-off one. And what decodes to nothing is checked there.
       if (job.bitmap || !(error instanceof ImageError) || error.code !== 'unreadable') throw error;
       job.bitmap = await rasterize();
       return await start();

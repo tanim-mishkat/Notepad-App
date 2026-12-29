@@ -63,7 +63,7 @@ export function createSurface({ width, height }: Size): Surface {
   }
 }
 
-function canAllocate(size: Size): boolean {
+export function canAllocate(size: Size): boolean {
   try {
     release(createSurface(size));
     return true;
@@ -72,7 +72,7 @@ function canAllocate(size: Size): boolean {
   }
 }
 
-function toBlob(canvas: Canvas, type: string, quality?: number): Promise<Blob> {
+export function toBlob(canvas: Canvas, type: string, quality?: number): Promise<Blob> {
   if ('convertToBlob' in canvas) return canvas.convertToBlob({ type, quality });
   return new Promise((resolve, reject) => {
     canvas.toBlob(
@@ -111,6 +111,20 @@ async function encodeSurface(surface: Surface, format: OutFormat, quality?: numb
   }
 }
 
+/**
+ * Nothing at all to see: WebKit answers a cut-off file with a clear bitmap and no error.
+ * Seen on a small copy, so the check costs next to nothing.
+ */
+function isClear(bitmap: ImageBitmap) {
+  const surface = createSurface({ width: 8, height: 8 });
+  try {
+    surface.ctx.drawImage(bitmap, 0, 0, 8, 8);
+    return surface.ctx.getImageData(0, 0, 8, 8).data.every((value, i) => i % 4 < 3 || !value);
+  } finally {
+    release(surface);
+  }
+}
+
 async function decode({ blob, source }: Job, scale: number): Promise<ImageBitmap> {
   const full: ImageBitmapOptions = { imageOrientation: 'from-image' };
   try {
@@ -139,6 +153,11 @@ async function decode({ blob, source }: Job, scale: number): Promise<ImageBitmap
 async function decodeCrop(job: Job, scale: number): Promise<ImageBitmap> {
   const { source, edits } = job;
   const whole = await decode(job, scale);
+  // `<img>` then says whether there really is nothing there.
+  if (isClear(whole)) {
+    whole.close();
+    throw new ImageError('unreadable');
+  }
   const crop = cropRect(source, edits.crop);
   if (crop.width === source.width && crop.height === source.height) return whole;
   const rect = inwardRect(crop, source, whole);

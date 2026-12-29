@@ -8,6 +8,8 @@ type Props = Omit<InputHTMLAttributes<HTMLInputElement>, 'onChange' | 'value'> &
   /** A quiet mark before or after the number, such as W or KB. */
   prefix?: string;
   suffix?: string;
+  /** What is kept of the typed text; whole numbers unless said otherwise. */
+  clean?: (text: string) => string;
   ref?: Ref<HTMLInputElement>;
 };
 
@@ -18,6 +20,7 @@ export default function NumberField({
   onChange,
   prefix,
   suffix,
+  clean = wholeNumber,
   className = '',
   ...rest
 }: Props) {
@@ -38,7 +41,7 @@ export default function NumberField({
         value={value}
         // Typing replaces the number instead of adding to it.
         onFocus={(event) => event.currentTarget.select()}
-        onChange={(event) => onChange(wholeNumber(event.target.value))}
+        onChange={(event) => onChange(clean(event.target.value))}
         className="w-full min-w-0 flex-1 bg-transparent text-base tabular-nums outline-none"
         {...rest}
       />

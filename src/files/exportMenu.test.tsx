@@ -3,8 +3,11 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createItem, getItem, listChildren, type Item } from '../db';
 import { ImageError } from '../editors/image/engine/types';
+import { PdfError } from '../editors/pdf/engine/types';
 import { useToast } from '../ui/toast';
+import { exportActions } from './itemActions';
 import ItemSheet from './ItemSheet';
+import { setPending } from './pending';
 import { openSheet, useItemSheet } from './sheetStore';
 import type * as Registry from '../convert/registry';
 
@@ -121,6 +124,21 @@ describe('Export', () => {
     await waitFor(() => expect(document.activeElement).toBe(expected));
   });
 
+  it('lists text and Markdown for a PDF, and says when it has no text', async () => {
+    registry.targetsFor.mockImplementation((from: string) => (from === 'pdf' ? ['txt', 'md'] : []));
+    registry.convert.mockRejectedValue(new PdfError('no-text'));
+    menu(await createItem({ kind: 'pdf', name: 'scan.pdf', blob: new Blob(['x']) }));
+    press('Export');
+    expect(row('Text')).toBeTruthy();
+    expect(row('Markdown')).toBeTruthy();
+
+    press('Text');
+    await waitFor(() =>
+      expect(useToast.getState().current?.message).toBe('This PDF has no text to copy.'),
+    );
+    expect(platform.saveFile).not.toHaveBeenCalled();
+  });
+
   it('offers Export instead of Save copy for a note', async () => {
     menu(await note());
 
@@ -135,6 +153,34 @@ describe('Export', () => {
     expect(row('Save copy')).not.toBeNull();
     expect(row('Export')).toBeNull();
     expect(row('Save as note')).toBeNull();
+  });
+});
+
+describe('a file with changes not yet saved on its screen', () => {
+  const HANDS_ON = ['Duplicate', 'Share', 'Save copy', 'Export', 'Save as note'];
+
+  it('is not handed on as it is stored, and says why', async () => {
+    const { doc } = await word();
+    setPending(doc.id, 'Save page changes to share or export.');
+    menu(doc);
+    for (const name of HANDS_ON) expect([name, row(name)]).toEqual([name, null]);
+    for (const name of ['Rename', 'Move', 'Pin', 'Delete']) expect(row(name)).not.toBeNull();
+    expect(screen.getByText('Save page changes to share or export.')).toBeTruthy();
+    // Nor by the formats it could be exported as.
+    expect(exportActions(doc, true)).toEqual([]);
+    expect(exportActions(doc).map(({ label }) => label)).toEqual(['Markdown']);
+
+    act(() => setPending(doc.id, undefined));
+    for (const name of HANDS_ON) expect(row(name)).not.toBeNull();
+    expect(screen.queryByText(/Save page changes/)).toBeNull();
+  });
+
+  it('leaves every other file as it was', async () => {
+    const { doc } = await word();
+    setPending('another', 'Save page changes to share or export.');
+    menu(doc);
+    for (const name of HANDS_ON) expect(row(name)).not.toBeNull();
+    setPending('another', undefined);
   });
 });
 

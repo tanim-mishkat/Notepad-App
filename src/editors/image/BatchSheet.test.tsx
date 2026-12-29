@@ -84,6 +84,19 @@ describe('BatchSheet', () => {
     expect(sheet().getByRole('radio', { name: 'JPEG', hidden: true }).ariaChecked).toBe('true');
   });
 
+  it('offers one PDF of them only where there is a way to make it', async () => {
+    await openBatch();
+    expect(sheet().queryByRole('button', { name: 'As one PDF', hidden: true })).toBeNull();
+    cleanup();
+
+    const asPdf = vi.fn();
+    const item = await createItem({ kind: 'image', name: 'z.jpg', blob: new Blob(['z']) });
+    render(<BatchSheet open items={[item]} onClose={() => {}} onPdf={asPdf} />);
+    fireEvent.click(await sheet().findByRole('button', { name: 'As one PDF', hidden: true }));
+    expect(asPdf).toHaveBeenCalled();
+    expect(engine.processImage).not.toHaveBeenCalled();
+  });
+
   it('applies one format, limit and longest side to every image', async () => {
     await openBatch();
     choose('WebP');

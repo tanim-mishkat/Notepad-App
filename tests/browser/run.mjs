@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { chromium, firefox, webkit } from 'playwright-core';
 import { build, preview } from 'vite';
+import { pdfjsAssets } from '../../vite-pdfjs-assets.ts';
 
 const BROWSERS = {
   chrome: () => chromium.launch({ channel: 'chrome' }),
@@ -18,7 +19,7 @@ const BROWSERS = {
 setTimeout(() => {
   console.error('Browser tests timed out.');
   process.exit(1);
-}, 240_000).unref();
+}, 420_000).unref();
 
 const named = process.argv.slice(2);
 const unknown = named.filter((name) => !(name in BROWSERS));
@@ -61,11 +62,34 @@ async function launch() {
   return [main, ...optional.filter((entry) => !entry.missing)];
 }
 
+// Two pages, one reading each way.
+const PRINTED =
+  '<p><a href="https://example.com/">A link</a></p>' +
+  '<p>He wrote ירושלים היא עיר here</p>' +
+  '<p>We use Excel و Word</p>' +
+  '<p>The word قلم means pen</p>' +
+  '<p style="break-before: page">Second page: the office is flat</p>' +
+  '<p dir="rtl" lang="ar">هذا نص عربي لاختبار البحث. الطقس جميل اليوم في القاهرة.</p>' +
+  '<p dir="rtl" lang="he">זהו טקסט בעברית. מזג האוויר נעים היום.</p>' +
+  '<p dir="rtl" lang="ar">في الأعوام 2019-2020 راجع https://example.com/a-b الآن.</p>' +
+  '<p dir="rtl" lang="he">ביקרתי ב New York אתמול (בקיץ).</p>' +
+  '<p dir="rtl" lang="he">(שלום עולם)</p>';
+
 /** Runs every case on one thread path, writing to `log`. Returns the number of failures. */
 async function test({ name, browser }, url, path, log) {
   const context = await browser.newContext();
   const requests = [];
   context.on('request', (request) => requests.push(request.url()));
+  // Only Chromium can print to PDF.
+  if (name === 'chrome' || name === 'msedge') {
+    await context.exposeFunction('printedPdf', async () => {
+      const sheet = await context.newPage();
+      await sheet.setContent(PRINTED);
+      const pdf = await sheet.pdf();
+      await sheet.close();
+      return [...pdf];
+    });
+  }
   const page = await context.newPage();
   const errors = [];
   page.on('pageerror', (error) => errors.push(error.message));
@@ -77,7 +101,7 @@ async function test({ name, browser }, url, path, log) {
 
   log(`\n${name} ${browser.version()}, ${path} thread`);
   await page.goto(`${url}?path=${path}`);
-  await page.waitForFunction(() => window.suite, undefined, { timeout: 15_000 });
+  await page.waitForFunction(() => window.suite, undefined, { timeout: 45_000 });
   const { names, hasWorkerPath } = await page.evaluate(() => window.suite);
   if (path === 'worker' && !hasWorkerPath) {
     log('  skipped: no OffscreenCanvas in this build, so no worker is used');
@@ -125,7 +149,7 @@ let failed = 0;
 let server;
 try {
   // As in vite.config.ts: the image worker is an ES module.
-  await build({ ...shared, worker: { format: 'es' } });
+  await build({ ...shared, worker: { format: 'es' }, plugins: [pdfjsAssets()] });
   server = await preview(shared);
   const url = server.resolvedUrls.local[0];
   // Browsers side by side, each one's output printed when it is done.

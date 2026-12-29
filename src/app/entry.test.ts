@@ -34,6 +34,8 @@ function loadedWith(file: string) {
 }
 
 const IMAGE_TOOLS = '/src/editors/image/';
+/** Loaded only on demand itself, and the one other place that may import the image engine. */
+const PDF_TOOLS = '/src/editors/pdf/';
 const isTest = (file: string) => /\.test\.tsx?$/.test(file);
 
 describe('the image tools', () => {
@@ -69,7 +71,10 @@ describe('the image tools', () => {
   it('are loaded with no other screen: everything outside reaches them through import()', () => {
     const outside = Object.keys(sources).filter(
       (file) =>
-        !file.startsWith(IMAGE_TOOLS) && !isTest(file) && file !== '/src/convert/imageConvert.ts',
+        !file.startsWith(IMAGE_TOOLS) &&
+        !file.startsWith(PDF_TOOLS) &&
+        !isTest(file) &&
+        file !== '/src/convert/imageConvert.ts',
     );
     const leaks = outside.flatMap((file) =>
       loadedWith(file)
@@ -82,5 +87,53 @@ describe('the image tools', () => {
     expect(lazy('/src/app/ItemScreen.tsx', '../editors/image/ImageScreen')).toBe(true);
     expect(lazy('/src/app/KindScreen.tsx', '../editors/image/BatchSheet')).toBe(true);
     expect(lazy('/src/files/FilesScreen.tsx', '../editors/image/BatchSheet')).toBe(true);
+  });
+});
+
+describe('the PDF engine', () => {
+  const LIBRARIES = /pdfjs-dist|@cantoo\/pdf-lib/;
+  const CONVERTERS = ['imageToPdf', 'pdfToMd', 'pdfToTxt'].map((name) => `/src/convert/${name}.ts`);
+
+  it('is reached from outside only by import()', () => {
+    const outside = Object.keys(sources).filter(
+      (file) => !file.startsWith(PDF_TOOLS) && !isTest(file) && !CONVERTERS.includes(file),
+    );
+    const leaks = outside.flatMap((file) => {
+      const { files, packages } = loadedWith(file);
+      return [
+        ...files.filter((target) => target.startsWith(PDF_TOOLS) || CONVERTERS.includes(target)),
+        ...packages.filter((name) => LIBRARIES.test(name)),
+      ].map((target) => `${file} -> ${target}`);
+    });
+    expect(leaks).toEqual([]);
+
+    // The screens that use it, each behind its own import().
+    const lazy = (file: string, target: string) => sources[file]!.includes(`import('${target}')`);
+    expect(lazy('/src/app/ItemScreen.tsx', '../editors/pdf/PdfScreen')).toBe(true);
+    expect(lazy('/src/app/KindScreen.tsx', '../editors/pdf/CombineSheet')).toBe(true);
+    expect(lazy('/src/files/FilesScreen.tsx', '../editors/pdf/CombineSheet')).toBe(true);
+  });
+
+  it('is caught when a screen outside imports it with the page', () => {
+    const file = '/src/app/Probe.tsx';
+    sources[file] = "import PdfScreen from '../editors/pdf/PdfScreen';";
+    expect(loadedWith(file).files).toEqual(['/src/editors/pdf/PdfScreen.tsx']);
+    // And the screen itself does load the engine, so such an import would bring it along.
+    const files = new Set(['/src/editors/pdf/PdfScreen.tsx']);
+    for (const next of files) loadedWith(next).files.forEach((target) => files.add(target));
+    expect([...files]).toContain('/src/editors/pdf/engine/index.ts');
+    delete sources[file];
+  });
+
+  it('loads no library until one is needed', () => {
+    const files = new Set(['/src/editors/pdf/engine/index.ts']);
+    const packages = new Set<string>();
+    for (const file of files) {
+      const loaded = loadedWith(file);
+      loaded.files.forEach((target) => files.add(target));
+      loaded.packages.forEach((name) => packages.add(name));
+    }
+    expect([...files]).toContain('/src/editors/pdf/engine/render.ts');
+    expect([...packages].filter((name) => LIBRARIES.test(name))).toEqual([]);
   });
 });

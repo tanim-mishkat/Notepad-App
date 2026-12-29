@@ -1,13 +1,13 @@
 import { ChevronDown } from 'lucide-react';
-import { useEffect, useId, useRef, useState } from 'react';
+import { useEffect, useId, useState } from 'react';
 import type { Item } from '../../db';
 import Button from '../../ui/Button';
-import ErrorText from '../../ui/ErrorText';
-import KindGlyph from '../../ui/KindGlyph';
 import Segmented, { type Option } from '../../ui/Segmented';
 import Sheet from '../../ui/Sheet';
-import { toast } from '../../ui/toast';
-import { countAnimated, imagesOf, runBatch, type BatchProgress, type BatchResult } from './batch';
+import { runCount } from '../run';
+import { RunBar, RunDone, RunHeading } from '../RunProgress';
+import { useRun } from '../useRun';
+import { countAnimated, imagesOf, runBatch } from './batch';
 import { supportedOutputs, type OutFormat } from './engine';
 import './image.css';
 import NumberField from './NumberField';
@@ -21,6 +21,8 @@ interface Props {
   onClose: () => void;
   /** After a run, whatever came of it. */
   onDone?: () => void;
+  /** Where there is a way to make one PDF of them instead: asked to take over. */
+  onPdf?: () => void;
 }
 
 type Side = number | 'custom' | null;
@@ -32,14 +34,9 @@ const SIDES: Option<Side>[] = [
   { value: 'custom', label: 'Custom' },
 ];
 
-type Phase =
-  | { name: 'setup' }
-  | { name: 'running'; progress: BatchProgress }
-  | { name: 'done'; result: BatchResult };
-
 const count = (n: number) => `${n} ${n === 1 ? 'image' : 'images'}`;
 
-function Content({ open, items, onClose, onDone }: Props) {
+function Content({ open, items, onClose, onDone, onPdf }: Props) {
   const images = imagesOf(items);
   const [formats, setFormats] = useState<OutFormat[]>(['jpeg', 'png']);
   const [options, setOptions] = useState(() => defaultOptions('jpeg'));
@@ -47,131 +44,42 @@ function Content({ open, items, onClose, onDone }: Props) {
   const [customSide, setCustomSide] = useState('');
   const [sizing, setSizing] = useState(false);
   const [animated, setAnimated] = useState(0);
-  const [phase, setPhase] = useState<Phase>({ name: 'setup' });
-  const abort = useRef<AbortController>(undefined);
-  const mounted = useRef(false);
-  const shown = useRef(open);
-  // What a stopped run left to tell is told once: opening again starts over.
-  const [wasOpen, setWasOpen] = useState(open);
-  if (wasOpen !== open) {
-    setWasOpen(open);
-    if (open && phase.name === 'done' && phase.result.cancelled) setPhase({ name: 'setup' });
-  }
+  const { phase, running, start: startRun, cancel } = useRun({ open, onClose, onDone });
   const sidesId = useId();
 
   useEffect(() => {
-    mounted.current = true;
-    void supportedOutputs().then((supported) => mounted.current && setFormats(supported));
-    void countAnimated(items).then((count) => mounted.current && setAnimated(count));
+    let active = true;
+    void supportedOutputs().then((supported) => active && setFormats(supported));
+    void countAnimated(items).then((count) => active && setAnimated(count));
     return () => {
-      mounted.current = false;
-      // Leaving ends the run; what is saved stays.
-      abort.current?.abort();
+      active = false;
     };
   }, [items]);
 
-  // A sheet that is put away is not left working out of sight.
-  useEffect(() => {
-    shown.current = open;
-    if (!open) abort.current?.abort();
-  }, [open]);
-
   const output = toOutput(options);
   const maxSide = side === 'custom' ? Number(customSide) : (side ?? undefined);
-  const running = phase.name === 'running';
   const sideMissing = side === 'custom' && !(maxSide! >= 1);
   // A size still to be typed is not folded away.
   const sizingOpen = sizing || sideMissing;
   const sideLabel = side === null ? 'Any' : sideMissing ? 'Custom' : `${maxSide} px`;
 
-  async function start() {
-    if (!output || running) return;
-    const controller = new AbortController();
-    abort.current = controller;
-    setPhase({ name: 'running', progress: { done: 0, total: images.length, current: '' } });
-    const result = await runBatch(
-      images,
-      { output, maxSide },
-      (progress) => mounted.current && setPhase({ name: 'running', progress }),
-      controller.signal,
+  const start = () =>
+    output &&
+    startRun(images.length, (onProgress, signal) =>
+      runBatch(images, { output, maxSide }, onProgress, signal),
     );
-    const saved = result.saved.length;
-    if (result.cancelled) {
-      // Stopped: the selection is still wanted. What had failed is still told, here if the
-      // sheet is in view.
-      const told = mounted.current && shown.current && result.failed.length > 0;
-      if (told) return setPhase({ name: 'done', result });
-      if (saved) toast(`${saved} of ${result.total} saved`);
-      if (!mounted.current) return;
-      setPhase({ name: 'setup' });
-      if (shown.current) onClose();
-      return;
-    }
-    if (!mounted.current) return void (saved && toast(saved === 1 ? 'Saved' : `${saved} saved`));
-    onDone?.();
-    if (result.failed.length) return setPhase({ name: 'done', result });
-    setPhase({ name: 'setup' });
-    onClose();
-    toast(saved === 1 ? 'Saved' : `${saved} saved`);
-  }
 
   if (phase.name === 'done') {
-    const { saved, failed, total } = phase.result;
-    return (
-      <div className="flex flex-col gap-2 p-2">
-        {/* A live region around the heading: the heading keeps its name. */}
-        <div role="status" className="flex items-center gap-3 pb-2">
-          <KindGlyph kind="image" />
-          <h2 className="font-semibold tabular-nums">
-            {saved.length} of {total} saved
-          </h2>
-        </div>
-        <ul>
-          {failed.map(({ name, message }, index) => (
-            <li key={index} className="border-b border-line py-2 last:border-b-0">
-              <p className="truncate">{name}</p>
-              <ErrorText role={undefined} className="mt-0.5">
-                {message}
-              </ErrorText>
-            </li>
-          ))}
-        </ul>
-        <Button className="self-end" onClick={onClose}>
-          Done
-        </Button>
-      </div>
-    );
+    return <RunDone kind="image" result={phase.result} onClose={onClose} />;
   }
 
-  const progress = running ? phase.progress : undefined;
+  const progress = phase.name === 'running' ? phase.progress : undefined;
   return (
     <div className="flex flex-col gap-4 p-2">
-      <div role="status" className="flex items-center gap-3">
-        <KindGlyph kind="image" />
-        <h2 className="font-semibold tabular-nums">
-          {progress
-            ? `${Math.min(progress.done + 1, progress.total)} of ${progress.total}`
-            : count(images.length)}
-        </h2>
-      </div>
+      <RunHeading kind="image">{progress ? runCount(progress) : count(images.length)}</RunHeading>
 
       {progress ? (
-        <div className="flex flex-col gap-2 pb-2">
-          <div
-            role="progressbar"
-            aria-label="Progress"
-            aria-valuemin={0}
-            aria-valuemax={progress.total}
-            aria-valuenow={progress.done}
-            className="h-1 overflow-hidden rounded-full bg-surface-2"
-          >
-            <div
-              className="h-full rounded-full bg-accent transition-[width]"
-              style={{ width: `${(progress.done / progress.total) * 100}%` }}
-            />
-          </div>
-          <p className="truncate text-sm text-text-2">{progress.current}</p>
-        </div>
+        <RunBar progress={progress} />
       ) : (
         <>
           <OutputFields options={options} onChange={setOptions} formats={formats} />
@@ -216,12 +124,22 @@ function Content({ open, items, onClose, onDone }: Props) {
       )}
 
       <div className="flex justify-end gap-2">
+        {onPdf && !running && (
+          <Button
+            variant="ghost"
+            className="mr-auto px-3"
+            disabled={!images.length}
+            onClick={onPdf}
+          >
+            As one PDF
+          </Button>
+        )}
         <Button
           variant="secondary"
           onClick={() => {
             // A run that is stopped closes the sheet itself, unless it has failures to show.
             if (!running) return onClose();
-            abort.current?.abort();
+            cancel();
           }}
         >
           Cancel
@@ -237,7 +155,7 @@ function Content({ open, items, onClose, onDone }: Props) {
 }
 
 /** One format, size limit and longest side for every image in `items`. */
-export default function BatchSheet({ open, items, onClose, onDone }: Props) {
+export default function BatchSheet({ open, items, onClose, onDone, onPdf }: Props) {
   // A new set of items starts a new form; the old one stays while the sheet closes.
   const [shown, setShown] = useState({ items, seq: 0 });
   if (shown.items !== items) setShown({ items, seq: shown.seq + 1 });
@@ -251,6 +169,7 @@ export default function BatchSheet({ open, items, onClose, onDone }: Props) {
           items={shown.items}
           onClose={onClose}
           onDone={onDone}
+          onPdf={onPdf}
         />
       </div>
     </Sheet>
