@@ -1,0 +1,128 @@
+/* The PDF tools. Colours come from the theme tokens only. */
+
+/* Pages are paper whatever the theme: the file says what colour they are. */
+.pdf-page {
+  position: absolute;
+  overflow: hidden;
+  background: var(--paper);
+  box-shadow: 0 0 0 1px var(--line);
+  contain: layout paint;
+}
+
+.pdf-page canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.pdf-layer {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+}
+
+/* Text set invisibly over the drawn page, to be selected and copied. */
+.pdf-text {
+  line-height: 1;
+  font-family: sans-serif;
+  color: transparent;
+  user-select: text;
+  -webkit-user-select: text;
+  forced-color-adjust: none;
+}
+
+.pdf-text span {
+  position: absolute;
+  white-space: pre;
+  transform-origin: 0 0;
+  cursor: text;
+}
+
+.pdf-text ::selection {
+  background: color-mix(in srgb, var(--accent) 35%, transparent);
+  color: transparent;
+}
+
+/* A match: a wash of the kind colour that leaves the words readable. */
+.pdf-hit {
+  position: absolute;
+  transform-origin: 0 0;
+  border-radius: 2px;
+  background: color-mix(in srgb, var(--accent) 28%, transparent);
+  mix-blend-mode: multiply;
+}
+
+.pdf-hit[data-current] {
+  background: color-mix(in srgb, var(--accent) 55%, transparent);
+  outline: 1.5px solid var(--accent);
+}
+
+.pdf-link {
+  position: absolute;
+  border-radius: 2px;
+  cursor: pointer;
+}
+
+.pdf-link:hover {
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+}
+
+/* The scroller takes two-finger gestures itself; one finger scrolls as usual. */
+.pdf-scroll {
+  overscroll-behavior: contain;
+  touch-action: pan-x pan-y;
+}
+
+/* Reached with Tab, so the arrow keys scroll it: the ring is inside, where it is not cut off. */
+.pdf-scroll:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+/* A page thumbnail in the organiser. */
+.pdf-tile {
+  position: absolute;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: flex-end;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+  transition:
+    translate 180ms var(--ease),
+    opacity 120ms;
+}
+
+.pdf-thumb {
+  position: relative;
+  background: var(--paper);
+  box-shadow: 0 0 0 1px var(--line);
+  transition: rotate 180ms var(--ease);
+}
+
+.pdf-thumb canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.pdf-tile[aria-pressed='true'] .pdf-thumb {
+  box-shadow: 0 0 0 2.5px var(--accent);
+}
+
+.pdf-tile:focus-visible {
+  outline: none;
+}
+
+.pdf-tile:focus-visible .pdf-thumb {
+  outline: 2px solid var(--accent);
+  outline-offset: 4px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pdf-tile,
+  .pdf-thumb {
+    transition: none;
+  }
+}

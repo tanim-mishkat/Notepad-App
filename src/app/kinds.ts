@@ -1,6 +1,6 @@
 import { WORK_KINDS, type WorkKind } from '../db/types';
 
-export type KindAction = 'new' | 'open';
+export type KindAction = 'new' | 'open' | 'images';
 
 export interface KindConfig {
   label: string;
@@ -12,7 +12,11 @@ export interface KindConfig {
 
 export const KINDS: Record<WorkKind, KindConfig> = {
   note: { label: 'Note', actions: ['new', 'open'], empty: 'Write your first note.' },
-  pdf: { label: 'PDF', actions: ['open'], empty: 'Open a PDF from your device.' },
+  pdf: {
+    label: 'PDF',
+    actions: ['open', 'images'],
+    empty: 'Open a PDF from your device, or make one from images.',
+  },
   // Doc and sheet get 'new' with their editors.
   doc: { label: 'Doc', actions: ['open'], empty: 'Open a doc from your device.' },
   sheet: { label: 'Sheet', actions: ['open'], empty: 'Open a sheet from your device.' },

@@ -62,11 +62,31 @@ async function launch() {
   return [main, ...optional.filter((entry) => !entry.missing)];
 }
 
+const PRINTED =
+  '<p><a href="https://example.com/">A link</a></p>' +
+  '<p style="break-before: page">Second page: the office is flat</p>' +
+  '<p dir="rtl" lang="ar">هذا نص عربي لاختبار البحث. الطقس جميل اليوم في القاهرة.</p>' +
+  '<p dir="rtl" lang="he">זהו טקסט בעברית. מזג האוויר נעים היום.</p>' +
+  '<p>The word قلم means pen</p>' +
+  '<p dir="rtl" lang="ar">في الأعوام 2019-2020 راجع https://example.com/a-b الآن.</p>' +
+  '<p dir="rtl" lang="he">ביקרתי ב New York אתמול (בקיץ).</p>' +
+  '<p dir="rtl" lang="he">(שלום עולם)</p>';
+
 /** Runs every case on one thread path, writing to `log`. Returns the number of failures. */
 async function test({ name, browser }, url, path, log) {
   const context = await browser.newContext();
   const requests = [];
   context.on('request', (request) => requests.push(request.url()));
+  // Only Chromium can print to PDF.
+  if (name === 'chrome' || name === 'msedge') {
+    await context.exposeFunction('printedPdf', async () => {
+      const sheet = await context.newPage();
+      await sheet.setContent(PRINTED);
+      const pdf = await sheet.pdf();
+      await sheet.close();
+      return [...pdf];
+    });
+  }
   const page = await context.newPage();
   const errors = [];
   page.on('pageerror', (error) => errors.push(error.message));

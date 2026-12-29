@@ -15,7 +15,7 @@ import { createSurface, release } from '../../image/engine/render';
 import { SNIFF_BYTES, sniff } from '../../image/engine/sniff';
 import { abortError, ImageError } from '../../image/engine/types';
 import { imageMatrix } from './geometry';
-import { readJpeg } from './jpeg';
+import { readJpeg, type Jpeg } from './jpeg';
 import { breathe } from './queue';
 import {
   MAX_WRITE_BYTES,
@@ -55,18 +55,21 @@ export const withinSide = (size: Size, max = MAX_SIDE) =>
 
 const ascii = (bytes: Uint8Array, at: number) => String.fromCharCode(...bytes.subarray(at, at + 4));
 
-/** The size of a PNG that can be embedded as it is; nothing if it says how to turn it. */
+/**
+ * The size of a PNG that can be embedded as it is. Nothing if the browser has to read it:
+ * it says how it is turned, or in what colours, which a PDF would not take along.
+ */
 function pngSize(bytes: Uint8Array): Size | undefined {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  let turned = false;
+  let decode = false;
   let whole = false;
   for (let at = 8; at + 8 <= bytes.length; at += 12 + view.getUint32(at)) {
     const type = ascii(bytes, at + 4);
-    turned ||= type === 'eXIf';
+    decode ||= type === 'eXIf' || type === 'iCCP' || type === 'cICP';
     whole ||= type === 'IEND';
   }
   if (!whole) throw new PdfError('bad-image');
-  return turned ? undefined : { width: view.getUint32(16), height: view.getUint32(20) };
+  return decode ? undefined : { width: view.getUint32(16), height: view.getUint32(20) };
 }
 
 /** Looked at in strips, so a large picture needs no second full copy. */
@@ -93,6 +96,14 @@ async function isOpaque(blob: Blob): Promise<boolean> {
 const close = (size: Size, wanted: Size) =>
   size.width <= wanted.width * 1.25 && size.height <= wanted.height * 1.25;
 
+/** A JPEG that goes in as it is. */
+function jpegPicture(jpeg: Jpeg, orientation: number, natural: Size): Picture {
+  const { bytes, profile, components } = jpeg;
+  // A profile for another number of channels would make the page unreadable.
+  const fits = profile && ascii(profile, 16) === (components === 1 ? 'GRAY' : 'RGB ');
+  return { bytes, png: false, orientation, natural, profile: fits ? profile : undefined };
+}
+
 /**
  * A picture ready to embed. JPEG and PNG of a sensible size go in as they are, their private
  * data removed; the rest goes through the image engine.
@@ -107,27 +118,28 @@ export async function readPicture(
   if (!format) throw new PdfError('bad-image');
 
   if (format === 'jpeg') {
+    // `null` where the file is damaged. The browser often shows such a file all the same.
     const jpeg = readJpeg(await readBytes(blob, MAX_WRITE_BYTES));
-    if (!jpeg) throw new PdfError('bad-image');
-    const { width, height, orientation, bytes, profile, components } = jpeg;
-    const natural = orientation > 4 ? { width: height, height: width } : { width, height };
+    const { width, height } = !jpeg
+      ? await probe(blob)
+      : jpeg.orientation > 4
+        ? { width: jpeg.height, height: jpeg.width }
+        : jpeg;
+    const natural = { width, height };
     const size = wanted(natural, false);
-    // CMYK and 12-bit go through the browser, which makes them ordinary.
-    const ordinary = jpeg.precision === 8 && jpeg.components !== 4;
-    if (ordinary && close(natural, size)) {
-      // A profile for another number of channels would make the page unreadable.
-      const space = components === 1 ? 'GRAY' : 'RGB ';
-      const fits = profile && ascii(profile, 16) === space;
-      return { bytes, png: false, orientation, natural, profile: fits ? profile : undefined };
-    }
+    // CMYK, 12-bit, lossless or arithmetic coding go through the browser, which writes
+    // them as ordinary JPEGs.
+    const ordinary = jpeg && jpeg.frame <= 2 && jpeg.precision === 8 && jpeg.components !== 4;
+    if (ordinary && close(natural, size)) return jpegPicture(jpeg, jpeg.orientation, natural);
     const result = await processImage(
       blob,
       { resize: close(natural, size) ? natural : size },
       { format: 'jpeg', quality: JPEG_QUALITY },
       signal,
     );
-    const smaller = await readBytes(result.blob, MAX_WRITE_BYTES);
-    return { bytes: smaller, png: false, orientation: 1, natural };
+    const written = readJpeg(await readBytes(result.blob, MAX_WRITE_BYTES));
+    if (!written) throw new PdfError('bad-image');
+    return jpegPicture(written, 1, natural);
   }
 
   if (format === 'png') {

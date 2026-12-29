@@ -1,5 +1,8 @@
 // AcroForm fields. XFA is not supported: its values are dropped where a plain form is beside it.
 import {
+  defaultDropdownAppearanceProvider,
+  defaultOptionListAppearanceProvider,
+  defaultTextFieldAppearanceProvider,
   PDFArray,
   PDFBool,
   PDFCheckBox,
@@ -24,6 +27,8 @@ import {
   rectangle,
   StandardFonts,
   type PDFField,
+  type PDFFont,
+  type PDFObject,
   type PDFOperator,
   type PDFPage,
   type PDFWidgetAnnotation,
@@ -33,73 +38,130 @@ import { textDirection } from '../../../convert/shared';
 import { displayedRect, isSideways, normalizeRotation, type Matrix } from './geometry';
 import { breathe } from './queue';
 import { PdfError, type FormField } from './types';
-import { geometry, load, loadDrawer, ownContents, save } from './writer';
+import { geometry, isolate, load, loadDrawer, save } from './writer';
 
 const name = PDFName.of;
 
-type TextLike = PDFTextField | PDFDropdown | PDFOptionList;
+type Choice = PDFDropdown | PDFOptionList;
+type TextLike = PDFTextField | Choice;
+type Value = string | boolean | string[];
+type Option = NonNullable<FormField['options']>[number];
+
+const isChoice = (field: PDFField): field is Choice =>
+  field instanceof PDFDropdown || field instanceof PDFOptionList;
 const isTextLike = (field: PDFField): field is TextLike =>
-  field instanceof PDFTextField || field instanceof PDFDropdown || field instanceof PDFOptionList;
+  field instanceof PDFTextField || isChoice(field);
 
 function kindOf(field: PDFField): FormField['kind'] | undefined {
   if (field instanceof PDFTextField) return 'text';
   if (field instanceof PDFCheckBox) return 'checkbox';
   if (field instanceof PDFRadioGroup) return 'radio';
-  if (field instanceof PDFDropdown || field instanceof PDFOptionList) return 'choice';
+  if (isChoice(field)) return 'choice';
 }
 
-function valueOf(field: PDFField): string | boolean {
+/** What a list offers: the value that is stored, and what is shown for it. */
+function choices(field: Choice): Option[] {
+  return field.acroField.getOptions().map(({ value, display }) => ({
+    value: value.decodeText(),
+    label: (display ?? value).decodeText(),
+  }));
+}
+
+/** The values chosen. Some writers store what is shown, which is taken back to its value. */
+function chosen(field: Choice, options: Option[]): string[] {
+  return field.acroField.getValues().map((stored) => {
+    const value = stored.decodeText();
+    if (options.some((option) => option.value === value)) return value;
+    return options.find((option) => option.label === value)?.value ?? value;
+  });
+}
+
+const labelled = (values: string[], options: Option[]) =>
+  values.map((value) => options.find((option) => option.value === value)?.label ?? value);
+
+function valueOf(field: PDFField): Value {
   try {
     if (field instanceof PDFCheckBox) return field.isChecked();
     if (field instanceof PDFRadioGroup) return field.getSelected() ?? '';
     if (field instanceof PDFTextField) return field.getText() ?? '';
-    return (field as PDFDropdown).getSelected()[0] ?? '';
+    const values = chosen(field as Choice, choices(field as Choice));
+    return (field as Choice).isMultiselect() ? values : (values[0] ?? '');
   } catch {
     // Rich text without a plain value.
-    return '';
+    return isChoice(field) && field.isMultiselect() ? [] : '';
   }
 }
 
-async function openForm(pdf: Blob) {
-  const doc = await load(pdf);
+/** A field entry as a viewer finds it: on the field, on one above it, or on the form. */
+function inherited(dict: PDFDict, key: string, form: PDFDict): PDFObject | undefined {
+  let node: unknown = dict;
+  for (let depth = 0; node instanceof PDFDict && depth < 32; depth++) {
+    const value = node.get(name(key));
+    if (value) return value;
+    node = node.lookup(name('Parent'));
+  }
+  return form.get(name(key));
+}
+
+function openForm(doc: PDFDocument) {
   const acro = doc.catalog.getAcroForm();
-  if (!acro) return { doc, fields: [] as PDFField[] };
+  if (!acro) return { fields: [] as PDFField[], xfa: false };
   const xfa = acro.dict.has(name('XFA'));
+  const listed = acro.dict.lookup(name('Fields'));
+  // Nothing but XFA: pdf-lib would take that away just by looking at the form.
+  if (xfa && !(listed instanceof PDFArray && listed.size())) {
+    return { fields: [] as PDFField[], xfa };
+  }
   const stale = acro.dict.lookup(name('NeedAppearances')) === PDFBool.True;
   const fields = doc.getForm().getFields();
-  if (xfa && !fields.length) throw new PdfError('xfa');
-  return { doc, acro, stale, fields };
+  // pdf-lib looks no higher than the field for its font, colour and alignment.
+  for (const { acroField } of fields) {
+    for (const key of ['DA', 'Q']) {
+      const value = inherited(acroField.dict, key, acro.dict);
+      if (value) acroField.dict.set(name(key), value);
+    }
+  }
+  return { acro, stale, fields, xfa };
 }
 
 export async function readForm(pdf: Blob): Promise<FormField[]> {
-  const { doc, fields } = await openForm(pdf);
+  const doc = await load(pdf);
+  const { fields, xfa } = openForm(doc);
+  if (xfa && !fields.length) throw new PdfError('xfa');
   const pages = doc.getPages();
-  const pageOf = new Map<PDFDict, number>();
+  // A page used twice shows the same widgets twice.
+  const pagesOf = new Map<PDFDict, Set<number>>();
   pages.forEach((page, i) => {
     for (const ref of page.node.Annots()?.asArray() ?? []) {
       const dict = doc.context.lookup(ref);
-      if (dict instanceof PDFDict) pageOf.set(dict, i);
+      if (!(dict instanceof PDFDict)) continue;
+      pagesOf.set(dict, (pagesOf.get(dict) ?? new Set()).add(i));
     }
   });
 
   return fields.flatMap((field): FormField[] => {
     const kind = kindOf(field);
     if (!kind) return [];
-    const options =
-      field instanceof PDFRadioGroup ||
-      field instanceof PDFDropdown ||
-      field instanceof PDFOptionList
-        ? field.getOptions()
+    const options = isChoice(field)
+      ? choices(field)
+      : field instanceof PDFRadioGroup
+        ? field.getOptions().map((value) => ({ value, label: value }))
         : undefined;
     const all = field.acroField.getWidgets();
     const widgets = all.flatMap((widget, i) => {
-      const page = pageOf.get(widget.dict);
-      if (page === undefined) return [];
-      const rect = displayedRect(geometry(pages[page]), widget.getRectangle());
-      const option = kind === 'radio' && options?.length === all.length ? options[i] : undefined;
-      return [{ page, rect, ...(option !== undefined && { option }) }];
+      const option = kind === 'radio' && options?.length === all.length ? options[i].value : null;
+      return [...(pagesOf.get(widget.dict) ?? [])].map((page) => ({
+        page,
+        rect: displayedRect(geometry(pages[page]), widget.getRectangle()),
+        ...(option !== null && { option }),
+      }));
     });
     if (!widgets.length) return [];
+    // Flags 2 and 32: Hidden and NoView.
+    const hidden = all.every((widget) => widget.hasFlag(2) || widget.hasFlag(32));
+    const text = field instanceof PDFTextField ? field : undefined;
+    const multiple = isChoice(field) && field.isMultiselect();
+    const maxLength = text?.getMaxLength();
     return [
       {
         name: field.getName(),
@@ -110,45 +172,121 @@ export async function readForm(pdf: Blob): Promise<FormField[]> {
         rect: widgets[0].rect,
         widgets,
         readOnly: field.isReadOnly(),
-        multiline: field instanceof PDFTextField ? field.isMultiline() : undefined,
+        ...(hidden && { hidden }),
+        ...(text && { multiline: text.isMultiline() }),
+        ...(multiple && { multiple }),
+        ...(maxLength !== undefined && { maxLength }),
       },
     ];
   });
 }
 
+function choose(doc: PDFDocument, field: Choice, value: Value) {
+  const multiple = field.isMultiselect();
+  if (multiple ? !Array.isArray(value) : typeof value !== 'string') throw new PdfError('invalid');
+  const options = choices(field);
+  const offered = (value: string) => options.some((option) => option.value === value);
+  // An empty value clears, unless it is one of the choices.
+  const values = [value].flat().filter((one) => one !== '' || offered(one)) as string[];
+  const free = field instanceof PDFDropdown && field.isEditable();
+  if (!values.every((one) => typeof one === 'string' && (free || offered(one)))) {
+    throw new PdfError('invalid');
+  }
+  const { dict } = field.acroField;
+  const stored = values.map((one) => PDFHexString.fromText(one));
+  if (!stored.length) dict.delete(name('V'));
+  else dict.set(name('V'), stored.length === 1 ? stored[0] : doc.context.obj(stored));
+  if (multiple && stored.length) {
+    const indices = options.flatMap((option, i) => (values.includes(option.value) ? [i] : []));
+    dict.set(name('I'), doc.context.obj(indices));
+  } else {
+    dict.delete(name('I'));
+  }
+}
+
 /** Checks the value against the field and stores it; appearances are made afterwards. */
-function setValue(field: PDFField, value: string | boolean, encodable: (text: string) => boolean) {
+function setValue(doc: PDFDocument, field: PDFField, value: Value) {
   const invalid = new PdfError('invalid');
   if (field.isReadOnly()) throw invalid;
   if (field instanceof PDFCheckBox) {
     if (typeof value !== 'boolean') throw invalid;
     if (value) field.check();
     else field.uncheck();
-    return;
-  }
-  if (typeof value !== 'string') throw invalid;
-  if (field instanceof PDFRadioGroup) {
+  } else if (isChoice(field)) {
+    choose(doc, field, value);
+  } else if (typeof value !== 'string') {
+    throw invalid;
+  } else if (field instanceof PDFRadioGroup) {
     if (!value) field.clear();
     else if (field.getOptions().includes(value)) field.select(value);
     else throw invalid;
   } else if (field instanceof PDFTextField) {
     const max = field.getMaxLength();
-    if (max !== undefined && value.length > max) throw invalid;
-    field.setText(value || undefined);
-  } else if (field instanceof PDFDropdown || field instanceof PDFOptionList) {
-    const listed = field.getOptions().includes(value);
-    const free = field instanceof PDFDropdown && field.isEditable();
-    if (value && !listed && !free) throw invalid;
-    if (!value) field.clear();
-    else if (encodable(value)) field.select(value);
-    else {
-      // `select` would draw it with the standard font, which cannot.
-      field.acroField.dict.set(name('V'), PDFHexString.fromText(value));
-      field.acroField.dict.delete(name('I'));
+    if (max !== undefined && value.length > max) {
+      const which = `"${field.getName()}" takes at most ${max} characters`;
+      throw new PdfError('invalid', which);
     }
+    field.setText(value || undefined);
   } else {
     throw invalid;
   }
+}
+
+/**
+ * pdf-lib's own appearance, showing what a viewer would: labels for a list's values, and
+ * dots for a password.
+ */
+function updateAppearances(field: TextLike, font: PDFFont) {
+  const view = (property: string, value: unknown) =>
+    Object.create(field, { [property]: { value: () => value } });
+  if (field instanceof PDFTextField) {
+    if (!field.isPassword()) return field.defaultUpdateAppearances(font);
+    const shown = view('getText', '\u2022'.repeat([...(field.getText() ?? '')].length));
+    field.updateAppearances(font, (_, widget) =>
+      defaultTextFieldAppearanceProvider(shown, widget, font),
+    );
+    return;
+  }
+  const options = choices(field);
+  const shown = view('getSelected', labelled(chosen(field, options), options));
+  if (field instanceof PDFDropdown) {
+    field.updateAppearances(font, (_, widget) =>
+      defaultDropdownAppearanceProvider(shown, widget, font),
+    );
+  } else {
+    field.updateAppearances(font, (_, widget) =>
+      defaultOptionListAppearanceProvider(shown, widget, font),
+    );
+  }
+}
+
+/** What a text field or list shows, and all the text that drawing it takes. */
+function shownText(field: TextLike) {
+  if (field instanceof PDFTextField) {
+    // Dots stand for a password, whatever it holds.
+    const text = field.isPassword() ? '' : String(valueOf(field));
+    return { value: text, all: text, multiline: field.isMultiline() };
+  }
+  const options = choices(field);
+  const value = labelled(chosen(field, options), options).join('\n');
+  const list = field instanceof PDFOptionList;
+  // A list box shows all its options.
+  const all = list ? options.map((option) => option.label).join('') + value : value;
+  return { value, all, multiline: list };
+}
+
+/** The fill colour a `/DA` string sets, as `#rrggbb`. */
+function colourOf(appearance = '') {
+  const [, list = '0', kind] =
+    [...appearance.matchAll(/((?:[\d.]+\s+){1,4})(rg|g|k)\b/g)].at(-1) ?? [];
+  const n = list.trim().split(/\s+/).map(Number);
+  const parts =
+    kind === 'rg' ? n : kind === 'k' ? [0, 1, 2].map((i) => 1 - (n[i] + n[3])) : [n[0], n[0], n[0]];
+  const hex = (part: number) =>
+    Math.round(Math.min(1, Math.max(0, part || 0)) * 255)
+      .toString(16)
+      .padStart(2, '0');
+  return `#${parts.map(hex).join('')}`;
 }
 
 /** Rotation of the widget's own content, as `/MK /R` asks. */
@@ -163,6 +301,7 @@ const turns: Record<number, Matrix> = {
 async function drawnAppearance(
   doc: PDFDocument,
   widget: PDFWidgetAnnotation,
+  field: TextLike,
   draw: Draw,
   value: string,
   multiline: boolean,
@@ -170,11 +309,16 @@ async function drawnAppearance(
   const { width, height } = widget.getRectangle();
   const rotation = normalizeRotation(widget.getAppearanceCharacteristics()?.getRotation() ?? 0);
   const [w, h] = isSideways(rotation) ? [height, width] : [width, height];
-  const set = Number(/([\d.]+)\s+Tf/.exec(widget.getDefaultAppearance() ?? '')?.[1]);
+  const appearance = widget.getDefaultAppearance() ?? field.acroField.getDefaultAppearance();
+  const set = Number(/([\d.]+)\s+Tf/.exec(appearance ?? '')?.[1]);
   const size = set > 0 ? set : Math.min(12, Math.max(4, multiline ? 12 : h * 0.66));
   // Only a multiline field wraps.
-  const lines = draw({ text: value, width: multiline ? w - 4 : 1e5, size, color: '#000000' });
-  const rtl = textDirection(value) === 'rtl';
+  const color = colourOf(appearance);
+  const lines = draw({ text: value, width: multiline ? w - 4 : 1e5, size, color });
+  // 0 left, 1 centred, 2 right. Unsaid, the text's own direction decides.
+  const { dict } = field.acroField;
+  const q = dict.lookup(name('Q'));
+  const align = q instanceof PDFNumber ? q.asNumber() : textDirection(value) === 'rtl' ? 2 : 0;
   const images: Record<string, PDFRef> = {};
   const operators: PDFOperator[] = [pushGraphicsState(), rectangle(0, 0, w, h), clip(), endPath()];
   let top = multiline ? h - 2 : (h + (lines[0]?.height ?? 0)) / 2;
@@ -182,7 +326,7 @@ async function drawnAppearance(
     const image = await doc.embedPng(line.image);
     images[`Line${i}`] = image.ref;
     top -= line.height;
-    const x = rtl ? w - 2 - line.width : 2;
+    const x = align === 1 ? (w - line.width) / 2 : align === 2 ? w - 2 - line.width : 2;
     operators.push(
       pushGraphicsState(),
       concatTransformationMatrix(line.width, 0, 0, line.height, x, top),
@@ -199,36 +343,52 @@ async function drawnAppearance(
   widget.setNormalAppearance(doc.context.register(form));
 }
 
-/** Draws every widget's appearance into its page, then removes the form. */
-function flatten(doc: PDFDocument) {
-  for (const page of doc.getPages()) flattenPage(doc, page);
+const isWidget = (dict: unknown): dict is PDFDict =>
+  dict instanceof PDFDict && dict.lookup(name('Subtype')) === name('Widget');
+
+/**
+ * Draws every widget's appearance into its page, then removes the form. Returns the pages
+ * drawn on, which are isolated.
+ */
+async function flatten(doc: PDFDocument, signal?: AbortSignal) {
+  const pages = doc.getPages().filter((page) =>
+    page.node
+      .Annots()
+      ?.asArray()
+      .some((ref) => isWidget(doc.context.lookup(ref))),
+  );
+  await isolate(doc, pages, signal);
+  // Deleted at the end: a page used twice shows the same widgets.
+  const drawn = new Set<PDFRef>();
+  for (const page of pages) flattenPage(doc, page, drawn);
+  drawn.forEach((ref) => doc.context.delete(ref));
   doc.catalog.delete(name('AcroForm'));
+  return new Set(pages);
 }
 
-function flattenPage(doc: PDFDocument, page: PDFPage) {
-  const annots = page.node.Annots();
-  if (!annots) return;
-  const kept = annots.asArray().filter((ref) => {
-    const widget = doc.context.lookup(ref);
-    if (!(widget instanceof PDFDict) || widget.lookup(name('Subtype')) !== name('Widget')) {
-      return true;
-    }
-    const flags = widget.lookup(name('F'));
-    // Hidden and NoView widgets show nothing.
-    if (flags instanceof PDFNumber && flags.asNumber() & (2 | 32)) return false;
-    const appearances = widget.lookup(name('AP'));
-    if (!(appearances instanceof PDFDict)) return false;
-    let normal = appearances.get(name('N'));
-    const states = doc.context.lookup(normal);
-    // A button has one appearance per state.
-    if (states instanceof PDFDict && !(states instanceof PDFStream)) {
-      const state = widget.lookup(name('AS'));
-      normal = states.get(state instanceof PDFName ? state : name('Off'));
-    }
-    if (normal instanceof PDFRef) stamp(doc, page, normal, widget);
-    if (ref instanceof PDFRef) doc.context.delete(ref);
-    return false;
-  });
+function flattenPage(doc: PDFDocument, page: PDFPage, drawn: Set<PDFRef>) {
+  const kept = page.node
+    .Annots()!
+    .asArray()
+    .filter((ref) => {
+      const widget = doc.context.lookup(ref);
+      if (!isWidget(widget)) return true;
+      const flags = widget.lookup(name('F'));
+      // Hidden and NoView widgets show nothing.
+      if (flags instanceof PDFNumber && flags.asNumber() & (2 | 32)) return false;
+      const appearances = widget.lookup(name('AP'));
+      if (!(appearances instanceof PDFDict)) return false;
+      let normal = appearances.get(name('N'));
+      const states = doc.context.lookup(normal);
+      // A button has one appearance per state.
+      if (states instanceof PDFDict && !(states instanceof PDFStream)) {
+        const state = widget.lookup(name('AS'));
+        normal = states.get(state instanceof PDFName ? state : name('Off'));
+      }
+      if (normal instanceof PDFRef) stamp(doc, page, normal, widget);
+      if (ref instanceof PDFRef) drawn.add(ref);
+      return false;
+    });
   page.node.set(name('Annots'), doc.context.obj(kept));
 }
 
@@ -259,7 +419,6 @@ function stamp(doc: PDFDocument, page: PDFPage, ref: PDFRef, widget: PDFDict) {
   const sx = Math.abs(rect[2] - rect[0]) / width;
   const sy = Math.abs(rect[3] - rect[1]) / height;
   form.dict.set(name('Subtype'), name('Form'));
-  ownContents(page.node);
   const key = page.node.newXObject('Field', ref);
   page.pushOperators(
     pushGraphicsState(),
@@ -276,13 +435,21 @@ function stamp(doc: PDFDocument, page: PDFPage, ref: PDFRef, widget: PDFDict) {
   );
 }
 
-export async function fillForm(
-  pdf: Blob,
-  values: Record<string, string | boolean>,
-  options: { flatten?: boolean } = {},
+/**
+ * Sets the values, redraws what they changed and flattens if asked. Returns the pages the
+ * flattening drew on.
+ */
+export async function completeForm(
+  doc: PDFDocument,
+  values: Record<string, Value>,
+  flat: boolean,
   signal?: AbortSignal,
-): Promise<Blob> {
-  const { doc, acro, stale, fields } = await openForm(pdf);
+): Promise<Set<PDFPage>> {
+  const { acro, stale, fields } = openForm(doc);
+  if (!acro) {
+    if (Object.keys(values).length) throw new PdfError('invalid');
+    return new Set();
+  }
   const font = await doc.embedFont(StandardFonts.Helvetica);
   const known = new Set(font.getCharacterSet());
   const encodable = (text: string) =>
@@ -293,7 +460,7 @@ export async function fillForm(
   for (const [key, value] of Object.entries(values)) {
     const field = byName.get(key);
     if (!field) throw new PdfError('invalid');
-    setValue(field, value, encodable);
+    setValue(doc, field, value);
     changed.add(field);
   }
 
@@ -305,26 +472,39 @@ export async function fillForm(
     const redraw =
       field.needsAppearancesUpdate() || (isTextLike(field) && (changed.has(field) || stale));
     if (!redraw) continue;
-    const value = isTextLike(field) ? String(valueOf(field)) : '';
-    // A list box shows all its options.
-    const shown = field instanceof PDFOptionList ? field.getOptions().join('') + value : value;
-    if (isTextLike(field) && !encodable(shown)) {
-      draw ??= await loadDrawer();
-      const multiline = field instanceof PDFTextField && field.isMultiline();
-      for (const widget of field.acroField.getWidgets()) {
-        await drawnAppearance(doc, widget, draw, value, multiline);
-      }
-      continue;
-    }
     try {
-      field.defaultUpdateAppearances(font);
+      if (!isTextLike(field)) {
+        field.defaultUpdateAppearances(font);
+        continue;
+      }
+      const { value, all, multiline } = shownText(field);
+      if (encodable(all)) {
+        updateAppearances(field, font);
+        continue;
+      }
+      draw ??= await loadDrawer();
+      for (const widget of field.acroField.getWidgets()) {
+        await drawnAppearance(doc, widget, field, draw, value, multiline);
+      }
     } catch (error) {
       // An untouched field with an odd definition keeps the look it has.
       if (changed.has(field)) throw error;
     }
   }
   // Viewers must show these appearances, not make their own.
-  acro?.dict.delete(name('NeedAppearances'));
-  if (options.flatten && acro) flatten(doc);
+  acro.dict.delete(name('NeedAppearances'));
+  return flat ? flatten(doc, signal) : new Set();
+}
+
+export async function fillForm(
+  pdf: Blob,
+  values: Record<string, Value>,
+  options: { flatten?: boolean } = {},
+  signal?: AbortSignal,
+): Promise<Blob> {
+  const doc = await load(pdf);
+  const { fields, xfa } = openForm(doc);
+  if (xfa && !fields.length) throw new PdfError('xfa');
+  await completeForm(doc, values, !!options.flatten, signal);
   return save(doc);
 }

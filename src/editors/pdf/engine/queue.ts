@@ -23,12 +23,23 @@ export function enqueue<T>(job: () => Promise<T>, signal?: AbortSignal): Promise
   });
 }
 
+/** Lets other work run, without a timer or a frame: a hidden tab holds both back. */
+export const nextTurn = () =>
+  new Promise<void>((resolve) => {
+    const { port1, port2 } = new MessageChannel();
+    port1.onmessage = () => {
+      port1.close();
+      resolve();
+    };
+    port2.postMessage(0);
+  });
+
 let yielded = 0;
 
 /** Between pages: lets the screen draw now and then, and ends an aborted job. */
 export async function breathe(signal?: AbortSignal) {
   if (performance.now() - yielded > 30) {
-    await new Promise((resolve) => setTimeout(resolve));
+    await nextTurn();
     yielded = performance.now();
   }
   throwIfAborted(signal);

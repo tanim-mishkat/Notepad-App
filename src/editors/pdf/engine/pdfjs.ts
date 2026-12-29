@@ -1,10 +1,11 @@
 // The pdf.js side: the library, its files, and opening a document with it.
-import type { PDFDocumentProxy } from 'pdfjs-dist';
+import type { PDFDocumentProxy, PDFPageProxy } from 'pdfjs-dist';
 import { MAX_VIEW_BYTES, PdfError, readBytes, toPdfError } from './types';
 
 type Library = typeof import('pdfjs-dist');
 
 let library: Promise<Library> | undefined;
+let pageCount: { pagesNumber: number } | undefined;
 
 /** Where the build puts the worker, character maps, fonts and decoders (vite-pdfjs-assets). */
 const assets = (version: string) =>
@@ -21,6 +22,8 @@ function loadLibrary(): Promise<Library> {
     (loaded) => {
       const base = assets(loaded.version);
       if (base) loaded.GlobalWorkerOptions.workerSrc = `${base}pdf.worker.min.js`;
+      pageCount = (loaded as unknown as { PagesMapper: { instance: typeof pageCount } }).PagesMapper
+        .instance;
       return loaded as unknown as Library;
     },
     (error) => {
@@ -47,6 +50,8 @@ export async function openRaw(pdf: Blob, password?: string): Promise<PDFDocument
     }),
     // Its colour converter is loaded in a way only a worker is allowed to.
     ...(typeof Worker === 'undefined' && { useWorkerFetch: false }),
+    // Never build code from what a file holds.
+    isEvalSupported: false,
     verbosity: VerbosityLevel.ERRORS,
   });
   try {
@@ -62,6 +67,27 @@ export async function openRaw(pdf: Blob, password?: string): Promise<PDFDocument
     }
     throw toPdfError(error);
   }
+}
+
+/**
+ * The only way to a page. pdf.js 5.4 keeps one page count for all open documents, so a
+ * smaller one opened later would hide pages of this one: it is set again before each call
+ * that checks it, with no `await` in between.
+ */
+export function getPage(doc: PDFDocumentProxy, index: number): Promise<PDFPageProxy> {
+  // A closed document would never answer.
+  if (doc.loadingTask.destroyed) return Promise.reject(new PdfError('unreadable'));
+  if (!Number.isInteger(index) || index < 0 || index >= doc.numPages) {
+    return Promise.reject(new PdfError('invalid'));
+  }
+  pageCount!.pagesNumber = doc.numPages;
+  return doc.getPage(index + 1);
+}
+
+/** Whether the file is encrypted at all, with a password to open it or without. */
+export async function isEncrypted(doc: PDFDocumentProxy) {
+  const { info } = await doc.getMetadata();
+  return !!(info as { EncryptFilterName?: string }).EncryptFilterName;
 }
 
 export const closeRaw = (doc: PDFDocumentProxy) => doc.loadingTask.destroy().catch(() => {});

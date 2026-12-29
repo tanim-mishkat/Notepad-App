@@ -34,6 +34,7 @@ afterEach(cleanup);
 
 const image = (name: string) => createItem({ kind: 'image', name, blob: new Blob([name]) });
 const file = (name: string) => createItem({ kind: 'file', name, blob: new Blob([name]) });
+const pdf = (name: string) => createItem({ kind: 'pdf', name, blob: new Blob([name]) });
 
 describe('opening several files from Images', () => {
   it('offers to convert the images together, leaving out what is not one', async () => {
@@ -67,4 +68,61 @@ describe('opening several files from Images', () => {
     expect(screen.queryByRole('heading', { level: 2 })).toBeNull();
     expect(location.pathname).toBe('/');
   });
+});
+
+describe('the PDF screen', () => {
+  // The sheet is a lazy import, which a busy machine takes its time over.
+  const heading = async () =>
+    (await screen.findByRole('heading', { level: 2 }, { timeout: 15_000 })).textContent;
+
+  it('offers to merge several PDFs opened at once', async () => {
+    actions.pickAndImport.mockResolvedValue([
+      await pdf('a.pdf'),
+      await file('b.zip'),
+      await pdf('c.pdf'),
+    ]);
+    render(<KindScreen kind="pdf" />);
+    fireEvent.click(screen.getByRole('button', { name: 'Open' }));
+
+    expect(await heading()).toBe('2 PDFs to one PDF');
+    expect(screen.getByRole('button', { name: 'Merge' })).toBeTruthy();
+    expect(location.pathname).toBe('/');
+  }, 20_000);
+
+  it('makes one PDF from images picked for it', async () => {
+    actions.pickAndImport.mockResolvedValue([await image('a.jpg'), await image('b.png')]);
+    render(<KindScreen kind="pdf" />);
+    fireEvent.click(screen.getByRole('button', { name: 'From images' }));
+
+    expect(await heading()).toBe('2 images to one PDF');
+    expect(actions.pickAndImport.mock.calls[0]![0]).toContain('image/');
+    expect(screen.getByRole('radio', { name: 'Fit' }).getAttribute('aria-checked')).toBe('true');
+  }, 20_000);
+
+  it('shows nothing when no image was picked', async () => {
+    actions.pickAndImport.mockResolvedValue([]);
+    render(<KindScreen kind="pdf" />);
+    fireEvent.click(screen.getByRole('button', { name: 'From images' }));
+
+    await waitFor(() => expect(actions.pickAndImport).toHaveBeenCalled());
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(document.querySelector('dialog')).toBeNull();
+  });
+});
+
+describe('several images opened from Images', () => {
+  it('can go into one PDF instead of being converted', async () => {
+    actions.pickAndImport.mockResolvedValue([await image('a.jpg'), await image('c.png')]);
+    render(<KindScreen kind="image" />);
+    fireEvent.click(screen.getByRole('button', { name: 'Open' }));
+
+    fireEvent.click(await screen.findByRole('button', { name: 'As one PDF' }, { timeout: 15_000 }));
+    await waitFor(
+      () =>
+        expect(
+          screen.getAllByRole('heading', { level: 2 }).map((heading) => heading.textContent),
+        ).toContain('2 images to one PDF'),
+      { timeout: 15_000 },
+    );
+  }, 30_000);
 });

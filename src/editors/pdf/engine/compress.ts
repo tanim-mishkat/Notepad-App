@@ -2,10 +2,10 @@ import { PDFArray, PDFDict, PDFDocument, PDFName, PDFNumber, PDFRawStream } from
 import { createSurface, release, toBlob, type Surface } from '../../image/engine/render';
 import { displayedSize } from './geometry';
 import { readJpeg } from './jpeg';
-import { closeRaw, openRaw } from './pdfjs';
+import { closeRaw, getPage, isEncrypted, openRaw } from './pdfjs';
 import { breathe } from './queue';
 import { renderSurface } from './render';
-import { MAX_WRITE_BYTES, PdfError, type CompressOptions, type Size } from './types';
+import { PdfError, readOnlyReason, type CompressOptions, type Size } from './types';
 import { geometry, load, save } from './writer';
 
 const name = PDFName.of;
@@ -123,13 +123,15 @@ async function recompress(pdf: Blob, quality: number, maxDpi: number, signal?: A
 
 /** Every page as one JPEG, at its displayed size. */
 async function rasterize(pdf: Blob, quality: number, maxDpi: number, signal?: AbortSignal) {
-  if (pdf.size > MAX_WRITE_BYTES) throw new PdfError('too-large');
+  const tooLarge = readOnlyReason(pdf.size, false);
+  if (tooLarge) throw new PdfError(tooLarge);
   // There is no password to give here, and rewriting is refused anyway.
   const source = await openRaw(pdf).catch((error) => {
     throw error.code === 'password' ? new PdfError('protected') : error;
   });
   try {
-    if ((await source.getPermissions()) !== null) throw new PdfError('protected');
+    const refused = readOnlyReason(pdf.size, await isEncrypted(source));
+    if (refused) throw new PdfError(refused);
     const doc = await PDFDocument.create();
     for (let i = 0; i < source.numPages; i++) {
       await breathe(signal);
@@ -142,7 +144,7 @@ async function rasterize(pdf: Blob, quality: number, maxDpi: number, signal?: Ab
       }
       const image = await doc.embedJpg(await jpeg.arrayBuffer());
       await image.embed();
-      const page = await source.getPage(i + 1);
+      const page = await getPage(source, i);
       const { width, height } = page.getViewport({ scale: 1 });
       doc.addPage([width, height]).drawImage(image, { x: 0, y: 0, width, height });
     }

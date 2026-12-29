@@ -172,7 +172,7 @@ describe('forms', () => {
     ]);
     expect(fields[1].multiline).toBe(true);
     expect(fields[3].widgets.map((w) => w.option)).toEqual(['red', 'blue']);
-    expect(fields[4].options).toEqual(['Dhaka', 'Oslo']);
+    expect(fields[4].options).toEqual(['Dhaka', 'Oslo'].map((value) => ({ value, label: value })));
     expect((await info(await makeForm())).hasForm).toBe(true);
     expect((await info(await makePdf())).hasForm).toBe(false);
     expect(await readForm(await makePdf())).toEqual([]);

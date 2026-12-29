@@ -5,7 +5,10 @@ import type { Convert } from './registry';
 /** Keeps the text from being read as Markdown: no heading or list is invented. */
 const escape = (text: string) =>
   text
-    .replace(/[\\`*_[\]<~|]|&(?=#?\w+;)/g, '\\$&')
+    // A bare address is left as it is: a backslash in it would become part of it.
+    .replace(/(\b(?:https?:\/\/|www\.)[^\s<>]+)|[\\`*_[\]<~|]|&(?=#?\w+;)/g, (found, address) =>
+      address ? found : `\\${found}`,
+    )
     .replace(/^[ \t]+/gm, '')
     .replace(/^([#>+=-])/gm, '\\$1')
     .replace(/^(\d{1,9})([.)])/gm, '$1\\$2');

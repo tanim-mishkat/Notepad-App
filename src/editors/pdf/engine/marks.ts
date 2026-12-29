@@ -25,11 +25,12 @@ import {
 } from '@cantoo/pdf-lib';
 import { BASELINE, PITCH, wrapText } from '../../../convert/lineLayout';
 import type { Draw } from '../../../convert/lineRender';
+import { completeForm } from './form';
 import { displayedSize, viewMatrix } from './geometry';
 import { drawPicture, embedPicture, PRINT_DPI, readPicture, scaled, withinSide } from './images';
 import { breathe } from './queue';
 import { PdfError, type Mark, type Size } from './types';
-import { geometry, load, loadDrawer, ownContents, save } from './writer';
+import { geometry, isolate, load, loadDrawer, save } from './writer';
 
 type Of<T extends Mark['type']> = Extract<Mark, { type: T }>;
 
@@ -45,9 +46,13 @@ function check(mark: Mark, pages: number) {
   const numbers: unknown[] = [];
   const colours: string[] = [];
   if (mark.type === 'text') numbers.push(mark.x, mark.y, mark.size);
-  if (mark.type === 'ink') numbers.push(mark.width, mark.opacity ?? 1, ...mark.points.flat(2));
+  // Appended one by one: a long stroke has more numbers than a call takes arguments.
+  if (mark.type === 'ink') {
+    numbers.push(mark.width, mark.opacity ?? 1);
+    for (const stroke of mark.points) for (const [x, y] of stroke) numbers.push(x, y);
+  }
   if (mark.type === 'highlight') {
-    numbers.push(...mark.rects.flatMap((r) => [r.x, r.y, r.width, r.height]));
+    for (const r of mark.rects) numbers.push(r.x, r.y, r.width, r.height);
   }
   if (mark.type === 'shape' || mark.type === 'image') {
     numbers.push(mark.x, mark.y, mark.width, mark.height);
@@ -112,14 +117,16 @@ function ink({ doc }: Tools, page: PDFPage, mark: Of<'ink'>, view: Size) {
     setLineWidth(mark.width),
     setLineCap(LineCapStyle.Round),
     setLineJoin(LineJoinStyle.Round),
-    // One path, so a faint pen does not darken where it crosses itself.
-    ...strokes.flatMap(([first, ...rest]) => [
-      moveTo(first[0], view.height - first[1]),
-      // A single point is a dot.
-      ...(rest.length ? rest : [first]).map(([px, py]) => lineTo(px, view.height - py)),
-    ]),
-    stroke(),
   );
+  // One path, so a faint pen does not darken where it crosses itself.
+  for (const [first, ...rest] of strokes) {
+    page.pushOperators(moveTo(first[0], view.height - first[1]));
+    // A single point is a dot.
+    for (const [px, py] of rest.length ? rest : [first]) {
+      page.pushOperators(lineTo(px, view.height - py));
+    }
+  }
+  page.pushOperators(stroke());
 }
 
 function highlight({ doc }: Tools, page: PDFPage, mark: Of<'highlight'>, view: Size) {
@@ -128,12 +135,11 @@ function highlight({ doc }: Tools, page: PDFPage, mark: Of<'highlight'>, view: S
     'Highlight',
     doc.context.obj({ Type: 'ExtGState', BM: BlendMode.Multiply }),
   );
-  page.pushOperators(
-    setGraphicsState(state),
-    setFillingColor(colour(mark.color)),
-    ...mark.rects.map((r) => rectangle(r.x, view.height - r.y - r.height, r.width, r.height)),
-    fill(),
-  );
+  page.pushOperators(setGraphicsState(state), setFillingColor(colour(mark.color)));
+  for (const r of mark.rects) {
+    page.pushOperators(rectangle(r.x, view.height - r.y - r.height, r.width, r.height));
+  }
+  page.pushOperators(fill());
 }
 
 function shape(page: PDFPage, mark: Of<'shape'>, view: Size) {
@@ -176,7 +182,12 @@ function shape(page: PDFPage, mark: Of<'shape'>, view: Size) {
   }
 }
 
-export async function applyMarks(pdf: Blob, marks: Mark[], signal?: AbortSignal): Promise<Blob> {
+export async function applyMarks(
+  pdf: Blob,
+  marks: Mark[],
+  options: { flatten?: boolean } = {},
+  signal?: AbortSignal,
+): Promise<Blob> {
   const doc = await load(pdf);
   const pages = doc.getPages();
   for (const mark of marks) check(mark, pages.length);
@@ -215,12 +226,19 @@ export async function applyMarks(pdf: Blob, marks: Mark[], signal?: AbortSignal)
     return entry;
   };
 
-  const touched = new Set<PDFPage>();
+  // A widget is drawn over the page: it has to be part of it for a mark to go on top.
+  const flat = options.flatten ? await completeForm(doc, {}, true, signal) : new Set<PDFPage>();
+  // What the page leaves of its graphics state must not reach the marks.
+  const marked = new Set(marks.map((mark) => pages[mark.page]));
+  await isolate(
+    doc,
+    [...marked].filter((page) => !flat.has(page)),
+    signal,
+  );
+
   for (const mark of marks) {
     await breathe(signal);
     const page = pages[mark.page];
-    if (!touched.has(page)) ownContents(page.node);
-    touched.add(page);
     const where = geometry(page);
     const view = displayedSize(where);
     page.pushOperators(pushGraphicsState(), concatTransformationMatrix(...viewMatrix(where)));

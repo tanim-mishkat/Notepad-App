@@ -3,6 +3,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createItem, getItem, listChildren, type Item } from '../db';
 import { ImageError } from '../editors/image/engine/types';
+import { PdfError } from '../editors/pdf/engine/types';
 import { useToast } from '../ui/toast';
 import ItemSheet from './ItemSheet';
 import { openSheet, useItemSheet } from './sheetStore';
@@ -119,6 +120,21 @@ describe('Export', () => {
     const sheet = screen.getByRole('heading', { name: 'Export', hidden: true }).closest('dialog')!;
     const expected = by === 'keyboard' ? row('PDF') : sheet.querySelector('.sheet-body');
     await waitFor(() => expect(document.activeElement).toBe(expected));
+  });
+
+  it('lists text and Markdown for a PDF, and says when it has no text', async () => {
+    registry.targetsFor.mockImplementation((from: string) => (from === 'pdf' ? ['txt', 'md'] : []));
+    registry.convert.mockRejectedValue(new PdfError('no-text'));
+    menu(await createItem({ kind: 'pdf', name: 'scan.pdf', blob: new Blob(['x']) }));
+    press('Export');
+    expect(row('Text')).toBeTruthy();
+    expect(row('Markdown')).toBeTruthy();
+
+    press('Text');
+    await waitFor(() =>
+      expect(useToast.getState().current?.message).toBe('This PDF has no text to copy.'),
+    );
+    expect(platform.saveFile).not.toHaveBeenCalled();
   });
 
   it('offers Export instead of Save copy for a note', async () => {

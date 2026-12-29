@@ -19,6 +19,8 @@
   --scrim-strength: 70%;
   --scrim: rgb(0 0 0 / var(--scrim-strength));
   --float: 0 0 #0000;
+  /* A document's page, which is white in either theme: the file says what is on it. */
+  --paper: #fff;
   --accent: var(--text);
   --ease: cubic-bezier(0.16, 1, 0.3, 1);
   --tabbar: env(safe-area-inset-bottom);

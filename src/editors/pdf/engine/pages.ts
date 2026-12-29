@@ -5,22 +5,20 @@ import {
   PDFDocument,
   PDFHexString,
   PDFName,
+  PDFNull,
+  PDFNumber,
   PDFObject,
   PDFObjectCopier,
   PDFPage,
   PDFRef,
   PDFStream,
   PDFString,
-  concatTransformationMatrix,
-  drawObject,
-  popGraphicsState,
-  pushGraphicsState,
   type PDFPageLeaf,
 } from '@cantoo/pdf-lib';
 import { apply, isSideways, normalizeRotation, type Matrix } from './geometry';
 import { breathe } from './queue';
 import { MAX_WRITE_BYTES, PdfError, type PageRef, type PageSize, type Size } from './types';
-import { geometry, load, ownContents, save } from './writer';
+import { geometry, isolate, load, ownContents, save } from './writer';
 
 const name = PDFName.of;
 
@@ -33,42 +31,54 @@ function annotations(node: PDFPageLeaf): { ref: PDFObject; dict: PDFDict }[] {
   });
 }
 
-/** A named destination, from the old dictionary or the name tree. */
-function named(doc: PDFDocument, key: string): PDFObject | undefined {
+/** A file's named destinations: those of its name tree, and of the older dictionary. */
+interface Names {
+  tree: Map<string, PDFObject>;
+  dict: Map<string, PDFObject>;
+}
+
+/** Read once per file: looking a name up in the tree for every link takes seconds. */
+function namesOf(doc: PDFDocument): Names {
+  const names: Names = { tree: new Map(), dict: new Map() };
   const old = doc.catalog.lookup(name('Dests'));
-  if (old instanceof PDFDict) return old.lookup(name(key));
-  const names = doc.catalog.lookup(name('Names'));
-  if (!(names instanceof PDFDict)) return;
-  const search = (node: PDFObject | undefined, depth: number): PDFObject | undefined => {
-    if (!(node instanceof PDFDict) || depth > 20) return;
+  if (old instanceof PDFDict) {
+    for (const [key, value] of old.entries()) names.dict.set(key.decodeText(), value);
+  }
+  const root = doc.catalog.lookup(name('Names'));
+  const seen = new Set<PDFObject>();
+  const nodes = root instanceof PDFDict ? [root.lookup(name('Dests'))] : [];
+  while (nodes.length) {
+    const node = nodes.pop();
+    if (!(node instanceof PDFDict) || seen.has(node)) continue;
+    seen.add(node);
     const leaf = node.lookup(name('Names'));
     if (leaf instanceof PDFArray) {
       for (let i = 0; i + 1 < leaf.size(); i += 2) {
-        const at = leaf.lookup(i);
-        if ((at instanceof PDFString || at instanceof PDFHexString) && at.decodeText() === key) {
-          return leaf.lookup(i + 1);
+        const key = leaf.lookup(i);
+        if (key instanceof PDFString || key instanceof PDFHexString) {
+          names.tree.set(key.decodeText(), leaf.get(i + 1));
         }
       }
     }
     const kids = node.lookup(name('Kids'));
-    if (!(kids instanceof PDFArray)) return;
-    for (let i = 0; i < kids.size(); i++) {
-      const found = search(kids.lookup(i), depth + 1);
-      if (found) return found;
-    }
-  };
-  return search(names.lookup(name('Dests')), 0);
+    if (kids instanceof PDFArray) for (let i = 0; i < kids.size(); i++) nodes.push(kids.lookup(i));
+  }
+  return names;
 }
 
 /** The `[page, ...]` array that a link within the document leads to. */
-function destination(doc: PDFDocument, annot: PDFDict): PDFArray | undefined {
+function destination(annot: PDFDict, names: Names): PDFArray | undefined {
   let target = annot.lookup(name('Dest'));
   const action = annot.lookup(name('A'));
   if (!target && action instanceof PDFDict && action.lookup(name('S')) === name('GoTo')) {
     target = action.lookup(name('D'));
   }
   if (target instanceof PDFName || target instanceof PDFString || target instanceof PDFHexString) {
-    target = named(doc, target.decodeText());
+    const key = target.decodeText();
+    // A name is meant for the dictionary, a string for the tree; either may hold it.
+    const [first, second] =
+      target instanceof PDFName ? [names.dict, names.tree] : [names.tree, names.dict];
+    target = annot.context.lookup(first.get(key) ?? second.get(key));
   }
   if (target instanceof PDFDict) target = target.lookup(name('D'));
   return target instanceof PDFArray ? target : undefined;
@@ -92,23 +102,28 @@ interface Source {
 
 /**
  * Cuts every reference from a page to other pages before copying, which would otherwise
- * bring them along unseen: back-references, article threads and links. Links to pages that
- * are kept are noted, to be made again.
+ * bring them along unseen: back-references, article threads, links and chained actions.
+ * Links to pages that are kept are noted, to be made again. Pages that are left out are
+ * then emptied, so nothing else can reach them.
  */
-function detach(source: Source) {
+async function detach(source: Source, signal?: AbortSignal) {
   const { doc, pages, wanted, links } = source;
   const index = new Map(pages.map((page, i) => [page.ref, i]));
+  let names: Names | undefined;
   for (const { node } of pages) {
     for (const { dict } of annotations(node)) dict.delete(name('P'));
   }
   for (const page of wanted) {
+    await breathe(signal);
     const { node } = pages[page];
     node.delete(name('B'));
     node.delete(name('AA'));
     const kept: PDFObject[] = [];
     for (const { ref, dict } of annotations(node)) {
       dict.delete(name('AA'));
-      const array = destination(doc, dict);
+      const action = dict.lookup(name('A'));
+      if (action instanceof PDFDict) action.delete(name('Next'));
+      const array = destination(dict, (names ??= namesOf(doc)));
       if (array) {
         const first = array.get(0);
         const target = first instanceof PDFRef ? index.get(first) : undefined;
@@ -125,6 +140,9 @@ function detach(source: Source) {
     }
     if (node.Annots()) node.set(name('Annots'), doc.context.obj(kept));
   }
+  pages.forEach(({ ref }, i) => {
+    if (!wanted.has(i)) doc.context.assign(ref, PDFNull);
+  });
 }
 
 /** Puts back the form that the copied widgets belong to; merged names are kept apart. */
@@ -182,30 +200,48 @@ function rebuildForm(out: PDFDocument, sources: Source[], pages: PDFPage[], owne
   out.catalog.set(name('AcroForm'), out.context.register(form));
 }
 
+/** The layers that a file does not show when opened. */
+function hiddenLayers(properties: PDFDict): PDFObject[] {
+  const view = properties.lookup(name('D'));
+  if (!(view instanceof PDFDict)) return [];
+  const list = (dict: PDFDict, key: string) => {
+    const array = dict.lookup(name(key));
+    return array instanceof PDFArray ? array.asArray() : [];
+  };
+  if (view.lookup(name('BaseState')) !== name('OFF')) return list(view, 'OFF');
+  const on = new Set(list(view, 'ON'));
+  return list(properties, 'OCGs').filter((layer) => !on.has(layer));
+}
+
 /** Without this, layers that were hidden would show. */
 function copyLayers(out: PDFDocument, sources: Source[]) {
   let layers: PDFDict | undefined;
+  const hidden: PDFObject[] = [];
   for (const { doc, copier } of sources) {
     const from = doc.catalog.get(name('OCProperties'));
     if (!from) continue;
     const copy = out.context.lookup(copier.copy(from));
     if (!(copy instanceof PDFDict)) continue;
+    hidden.push(...hiddenLayers(copy));
     if (!layers) {
       layers = copy;
       out.catalog.set(name('OCProperties'), layers);
       continue;
     }
-    const join = (to: PDFDict, more: PDFDict, key: string) => {
-      const extra = more.lookup(name(key));
-      if (!(extra instanceof PDFArray)) return;
-      let list = to.lookup(name(key));
-      if (!(list instanceof PDFArray)) to.set(name(key), (list = out.context.obj([])));
-      for (const item of extra.asArray()) (list as PDFArray).push(item);
-    };
-    join(layers, copy, 'OCGs');
-    const [to, more] = [layers.lookup(name('D')), copy.lookup(name('D'))];
-    if (to instanceof PDFDict && more instanceof PDFDict) join(to, more, 'OFF');
+    const extra = copy.lookup(name('OCGs'));
+    const list = layers.lookup(name('OCGs'));
+    if (extra instanceof PDFArray && list instanceof PDFArray) {
+      for (const item of extra.asArray()) list.push(item);
+    }
   }
+  if (!layers) return;
+  // Each file has its own idea of which layers start hidden: all of them are listed.
+  let view = layers.lookup(name('D'));
+  if (!(view instanceof PDFDict)) layers.set(name('D'), (view = out.context.obj({})));
+  const settings = view as PDFDict;
+  settings.delete(name('BaseState'));
+  settings.delete(name('ON'));
+  settings.set(name('OFF'), out.context.obj(hidden));
 }
 
 function copyMetadata(out: PDFDocument, from: PDFDocument) {
@@ -248,7 +284,7 @@ export async function assemble(
     entry.wanted.add(page);
   }
   const all = [...sources.values()];
-  all.forEach(detach);
+  for (const source of all) await detach(source, signal);
 
   const copies: PDFPage[] = [];
   const owners: Source[] = [];
@@ -272,8 +308,13 @@ export async function assemble(
 
   for (const source of all) {
     const at = first.get(source)!;
+    // Listed once a page: a page can hold thousands.
+    const listed = new Map<number, ReturnType<typeof annotations>>();
     for (const link of source.links) {
-      const annot = annotations(at.get(link.page)!.node)[link.at];
+      await breathe(signal);
+      let list = listed.get(link.page);
+      if (!list) listed.set(link.page, (list = annotations(at.get(link.page)!.node)));
+      const annot = list[link.at];
       const rest = link.rest.map((value) => value.clone(out.context));
       annot?.dict.set(name('Dest'), out.context.obj([at.get(link.target)!.ref, ...rest]));
     }
@@ -315,6 +356,65 @@ function moveAnnotation(dict: PDFDict, matrix: Matrix) {
   }
 }
 
+/** Which entries of a destination, by its type, are across and which are up the page. */
+const POSITIONS: Record<string, string> = {
+  '/XYZ': 'xy',
+  '/FitH': 'y',
+  '/FitBH': 'y',
+  '/FitV': 'x',
+  '/FitBV': 'x',
+  '/FitR': 'xyxy',
+};
+
+/**
+ * Moves the positions that links, bookmarks and names point at along with their pages. Any
+ * array that starts with a resized page is a destination, wherever it is kept.
+ */
+function moveDestinations(doc: PDFDocument, matrices: Map<PDFObject, Matrix>) {
+  const stack: PDFObject[] = doc.context.enumerateIndirectObjects().map(([, object]) => object);
+  while (stack.length) {
+    const object = stack.pop()!;
+    if (object instanceof PDFStream) stack.push(object.dict);
+    if (object instanceof PDFDict) {
+      for (const value of object.values()) if (!(value instanceof PDFRef)) stack.push(value);
+    }
+    if (!(object instanceof PDFArray) || !object.size()) continue;
+    for (const item of object.asArray()) if (!(item instanceof PDFRef)) stack.push(item);
+    const matrix = matrices.get(object.get(0));
+    const axes = matrix && object.size() > 1 && POSITIONS[String(object.get(1))];
+    if (!axes) continue;
+    [...axes].forEach((axis, i) => {
+      const at = i + 2;
+      const value = at < object.size() ? object.lookup(at) : undefined;
+      // `null` keeps the viewer where it is.
+      if (!(value instanceof PDFNumber)) return;
+      const [scale, , , , x, y] = matrix;
+      object.set(at, doc.context.obj(value.asNumber() * scale + (axis === 'x' ? x : y)));
+    });
+  }
+}
+
+/** A fixed font size is in the page's units, so a field redrawn later needs it scaled. */
+function scaleFont(doc: PDFDocument, annot: PDFDict, scale: number) {
+  const subtype = annot.lookup(name('Subtype'));
+  if (subtype !== name('Widget') && subtype !== name('FreeText')) return;
+  let node: unknown = annot;
+  let appearance: PDFObject | undefined;
+  for (let depth = 0; !appearance && node instanceof PDFDict && depth < 32; depth++) {
+    appearance = node.lookup(name('DA'));
+    node = node.lookup(name('Parent'));
+  }
+  appearance ??= doc.catalog.getAcroForm()?.dict.lookup(name('DA'));
+  if (!(appearance instanceof PDFString || appearance instanceof PDFHexString)) return;
+  const text = appearance.decodeText();
+  const scaled = text.replace(
+    /([\d.]+)(?=\s+Tf\b)/g,
+    (size) => `${Math.round(Number(size) * scale * 100) / 100}`,
+  );
+  // Set on the annotation itself: others may share the entry and scale differently.
+  if (scaled !== text) annot.set(name('DA'), PDFString.of(scaled.replace(/[()\\]/g, '\\$&')));
+}
+
 /** Scales each page onto the new size, centred; nothing is cut off. */
 export async function resizePages(pdf: Blob, size: PageSize, signal?: AbortSignal): Promise<Blob> {
   const target: Size = typeof size === 'string' ? PAGE_SIZES[size] : size;
@@ -322,62 +422,42 @@ export async function resizePages(pdf: Blob, size: PageSize, signal?: AbortSigna
   const fits = (side: number) => side >= 1 && side <= 14400;
   if (!target || !fits(target.width) || !fits(target.height)) throw new PdfError('invalid');
   const doc = await load(pdf);
+  const plans = new Map(
+    doc.getPages().map((page) => {
+      const { box, rotation, unit } = geometry(page);
+      const [shownWidth, shownHeight] = isSideways(rotation)
+        ? [box.height * unit, box.width * unit]
+        : [box.width * unit, box.height * unit];
+      // Each page keeps its orientation.
+      let { width, height } = target;
+      if (shownWidth !== shownHeight && shownWidth > shownHeight !== width > height) {
+        [width, height] = [height, width];
+      }
+      const [newWidth, newHeight] = isSideways(rotation) ? [height, width] : [width, height];
+      const scale = Math.min(newWidth / box.width, newHeight / box.height);
+      const x = (newWidth - box.width * scale) / 2 - box.x * scale;
+      const y = (newHeight - box.height * scale) / 2 - box.y * scale;
+      const matrix: Matrix = [scale, 0, 0, scale, x, y];
+      // The new scale takes in the old unit, which goes.
+      return [page, { box, matrix, width: newWidth, height: newHeight, scale: scale / unit }];
+    }),
+  );
+  await isolate(doc, [...plans.keys()], signal, (page) => plans.get(page)!);
+
   const moved = new Set<PDFDict>();
-  // The content streams that the forms replace, which would otherwise be written too.
-  const replaced = new Set<PDFRef>();
-  for (const page of doc.getPages()) {
+  for (const [page, { matrix, width, height, scale }] of plans) {
     await breathe(signal);
     const { node } = page;
-    const { box, rotation, unit } = geometry(page);
-    const [shownWidth, shownHeight] = isSideways(rotation)
-      ? [box.height * unit, box.width * unit]
-      : [box.width * unit, box.height * unit];
-    // Each page keeps its orientation.
-    let { width, height } = target;
-    if (shownWidth !== shownHeight && shownWidth > shownHeight !== width > height) {
-      [width, height] = [height, width];
-    }
-    const [newWidth, newHeight] = isSideways(rotation) ? [height, width] : [width, height];
-    const scale = Math.min(newWidth / box.width, newHeight / box.height);
-    const x = (newWidth - box.width * scale) / 2 - box.x * scale;
-    const y = (newHeight - box.height * scale) / 2 - box.y * scale;
-
-    // Wrapped as a form, which also carries along patterns that a transform would not move.
-    if (node.Contents()) {
-      const old = node.get(name('Contents'));
-      const list = doc.context.lookup(old);
-      for (const ref of [old, ...(list instanceof PDFArray ? list.asArray() : [])]) {
-        if (ref instanceof PDFRef) replaced.add(ref);
-      }
-      ownContents(node);
-      const bounds = {
-        left: box.x,
-        bottom: box.y,
-        right: box.x + box.width,
-        top: box.y + box.height,
-      };
-      const form = await doc.embedPage(page, bounds, [1, 0, 0, 1, 0, 0]);
-      await form.embed();
-      const group = node.get(name('Group'));
-      if (group) doc.context.lookup(form.ref, PDFStream).dict.set(name('Group'), group);
-      node.set(name('Resources'), doc.context.obj({ XObject: { Page: form.ref } }));
-      const content = doc.context.contentStream([
-        pushGraphicsState(),
-        concatTransformationMatrix(scale, 0, 0, scale, x, y),
-        drawObject('Page'),
-        popGraphicsState(),
-      ]);
-      node.set(name('Contents'), doc.context.obj([doc.context.register(content)]));
-    }
-
-    page.setMediaBox(0, 0, newWidth, newHeight);
-    page.setCropBox(0, 0, newWidth, newHeight);
+    page.setMediaBox(0, 0, width, height);
+    page.setCropBox(0, 0, width, height);
     for (const key of ['BleedBox', 'TrimBox', 'ArtBox', 'UserUnit']) node.delete(name(key));
     for (const { dict } of annotations(node)) {
-      if (!moved.has(dict)) moveAnnotation(dict, [scale, 0, 0, scale, x, y]);
+      if (moved.has(dict)) continue;
+      moveAnnotation(dict, matrix);
+      scaleFont(doc, dict, scale);
       moved.add(dict);
     }
   }
-  replaced.forEach((ref) => doc.context.delete(ref));
+  moveDestinations(doc, new Map([...plans].map(([page, { matrix }]) => [page.ref, matrix])));
   return save(doc);
 }

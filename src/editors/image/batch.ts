@@ -1,8 +1,8 @@
 // One format and size for many images. The engine takes one at a time; this is the loop.
-import { fetchBlob, fetchProblem, TOO_LARGE_ELSEWHERE } from '../../app/syncControl';
-import { getBlob, MAX_UPLOAD_BYTES, type Item } from '../../db';
+import { getBlob, type Item } from '../../db';
 import { errorMessage, isQuotaError } from '../../files/errors';
-import { isSyncConfigured } from '../../sync/config';
+import { readBlob as read, Unavailable } from '../read';
+import type { RunProgress, RunResult } from '../run';
 import { withinSide } from './edits';
 import { isAnimated, probe, processImage, type Edits, type Output } from './engine';
 import { saveBeside } from './save';
@@ -13,38 +13,10 @@ export interface BatchOptions {
   maxSide?: number;
 }
 
-export interface BatchProgress {
-  /** Images finished, saved or not. */
-  done: number;
-  total: number;
-  /** Name of the one being worked on. */
-  current: string;
-}
-
-export interface BatchResult {
-  saved: Item[];
-  failed: { name: string; message: string }[];
-  total: number;
-  cancelled: boolean;
-}
+export type BatchProgress = RunProgress;
+export type BatchResult = RunResult;
 
 export const imagesOf = (items: Item[]) => items.filter((item) => item.kind === 'image');
-
-class Unavailable extends Error {}
-
-/** The bytes, downloaded first if they are only in the cloud. */
-async function read(item: Item): Promise<Blob> {
-  const local = await getBlob(item.id);
-  if (local) return local;
-  if (!item.size || !isSyncConfigured)
-    throw new Unavailable('This file is empty. Import it again.');
-  if (item.size > MAX_UPLOAD_BYTES) throw new Unavailable(TOO_LARGE_ELSEWHERE);
-  try {
-    return await fetchBlob(item.id);
-  } catch (error) {
-    throw new Unavailable(fetchProblem(error));
-  }
-}
 
 /** How many of the images on this device move. Ones only in the cloud are not fetched to see. */
 export async function countAnimated(items: Item[]): Promise<number> {

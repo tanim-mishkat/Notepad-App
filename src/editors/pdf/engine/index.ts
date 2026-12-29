@@ -59,15 +59,20 @@ export const compress = (
 ): Promise<{ blob: Blob; changed: boolean }> =>
   enqueue(async () => (await import('./compress')).compress(pdf, options, signal), signal);
 
-export const applyMarks = (pdf: Blob, marks: Mark[], signal?: AbortSignal): Promise<Blob> =>
-  enqueue(async () => (await import('./marks')).applyMarks(pdf, marks, signal), signal);
+export const applyMarks = (
+  pdf: Blob,
+  marks: Mark[],
+  options?: { flatten?: boolean },
+  signal?: AbortSignal,
+): Promise<Blob> =>
+  enqueue(async () => (await import('./marks')).applyMarks(pdf, marks, options, signal), signal);
 
 export const readForm = (pdf: Blob): Promise<FormField[]> =>
   enqueue(async () => (await import('./form')).readForm(pdf));
 
 export const fillForm = (
   pdf: Blob,
-  values: Record<string, string | boolean>,
+  values: Record<string, string | boolean | string[]>,
   options?: { flatten?: boolean },
   signal?: AbortSignal,
 ): Promise<Blob> =>

@@ -1,47 +1,164 @@
 // The pdf-lib side: opening a file to rewrite it, and saving.
 import {
+  concatTransformationMatrix,
+  drawObject,
   EncryptedPDFError,
   PDFArray,
   PDFDocument,
+  PDFDict,
   PDFName,
+  PDFNull,
   PDFNumber,
+  PDFPageLeaf,
+  PDFPageTree,
+  PDFStream,
   PDFRef,
+  popGraphicsState,
+  pushGraphicsState,
   type PDFPage,
-  type PDFPageLeaf,
 } from '@cantoo/pdf-lib';
-import { normalizeRotation, type PageGeometry } from './geometry';
-import { MAX_WRITE_BYTES, PdfError, readBytes } from './types';
+import { displayedSize, normalizeRotation, type Matrix, type PageGeometry } from './geometry';
+import { closeRaw, getPage, isEncrypted, openRaw } from './pdfjs';
+import { breathe } from './queue';
+import { MAX_WRITE_BYTES, PdfError, readBytes, readOnlyReason, toPdfError } from './types';
 
-const ascii = (bytes: Uint8Array) => String.fromCharCode(...bytes);
+const latin1 = new TextDecoder('latin1');
+
+/** Where the last `%%EOF` begins, or -1. */
+function lastEnd(bytes: Uint8Array) {
+  for (let at = bytes.lastIndexOf(0x25); at > 0; at = bytes.lastIndexOf(0x25, at - 1)) {
+    if (latin1.decode(bytes.subarray(at - 1, at + 4)) === '%%EOF') return at - 1;
+  }
+  return -1;
+}
+
+/** Whether the last `startxref` still points at its table, as it does not once bytes are lost. */
+function offsetsHold(bytes: Uint8Array, end: number) {
+  const tail = latin1.decode(bytes.subarray(Math.max(0, end - 64), end));
+  const offset = Number(/startxref\s+(\d+)\s*$/.exec(tail)?.[1] ?? NaN);
+  // Offsets count from the header, which something may come before.
+  const header = latin1.decode(bytes.subarray(0, 1024)).indexOf('%PDF-');
+  return [offset, offset + header].some(
+    (at) =>
+      at >= 0 && /^\s*(xref|\d+\s+\d+\s+obj)/.test(latin1.decode(bytes.subarray(at, at + 32))),
+  );
+}
+
+/**
+ * Gives page tree nodes that lack their `/Type`, or count their pages wrongly, what they
+ * should have. True if anything had to be.
+ */
+function repairTree(doc: PDFDocument): boolean {
+  const { context } = doc;
+  const seen = new Set<PDFDict>();
+  let repaired = false;
+  const walk = (ref: unknown, depth: number): number => {
+    const node = ref instanceof PDFRef ? context.lookup(ref) : ref;
+    if (!(node instanceof PDFDict) || seen.has(node) || depth > 100) {
+      throw new PdfError('damaged');
+    }
+    seen.add(node);
+    const kids = node.lookup(PDFName.of('Kids'));
+    const Kind = kids instanceof PDFArray ? PDFPageTree : PDFPageLeaf;
+    let typed = node;
+    if (!(node instanceof Kind)) {
+      if (!(ref instanceof PDFRef)) throw new PdfError('damaged');
+      typed = Kind.fromMapWithContext(new Map(node.entries()), context);
+      typed.set(PDFName.of('Type'), PDFName.of(Kind === PDFPageTree ? 'Pages' : 'Page'));
+      context.assign(ref, typed);
+      repaired = true;
+    }
+    if (!(kids instanceof PDFArray)) return 1;
+    const count = kids.asArray().reduce((total, kid) => total + walk(kid, depth + 1), 0);
+    const stated = typed.lookup(PDFName.of('Count'));
+    if (!(stated instanceof PDFNumber) || stated.asNumber() !== count) {
+      typed.set(PDFName.of('Count'), context.obj(count));
+      repaired = true;
+    }
+    return count;
+  };
+  walk(doc.catalog.get(PDFName.of('Pages')), 0);
+  return repaired;
+}
+
+/** Whether the viewer shows these same pages: as many, of the same sizes. */
+async function sameAsViewer(pdf: Blob, pages: PDFPage[]) {
+  const source = await openRaw(pdf);
+  try {
+    if (source.numPages !== pages.length) return false;
+    for (const [i, page] of pages.entries()) {
+      const view = (await getPage(source, i)).getViewport({ scale: 1 });
+      const size = displayedSize(geometry(page));
+      const off = Math.abs(view.width - size.width) + Math.abs(view.height - size.height);
+      if (!(off < 0.1)) return false;
+    }
+    return true;
+  } finally {
+    await closeRaw(source);
+  }
+}
 
 /**
  * pdf-lib reads a cut-off file without complaint and would write it back with pages gone,
  * so what it read is checked.
  */
-export async function load(pdf: Blob): Promise<PDFDocument> {
-  const bytes = await readBytes(pdf, MAX_WRITE_BYTES);
-  if (!ascii(bytes.subarray(0, 1024)).includes('%PDF-')) throw new PdfError('unreadable');
-  let doc: PDFDocument;
-  try {
-    doc = await PDFDocument.load(bytes, { updateMetadata: false });
-  } catch (error) {
-    if (error instanceof EncryptedPDFError) throw new PdfError('protected');
-    throw error;
+async function parse(pdf: Blob, bytes: Uint8Array<ArrayBuffer>) {
+  if (!latin1.decode(bytes.subarray(0, 1024)).includes('%PDF-')) throw new PdfError('damaged');
+  const doc = await PDFDocument.load(bytes, { updateMetadata: false });
+  // The end marker is the last thing written. Junk may follow it, but no objects.
+  const end = lastEnd(bytes);
+  if (end < 0 || /\d\s+\d+\s+obj\b/.test(latin1.decode(bytes.subarray(end)))) {
+    throw new PdfError('damaged');
   }
-  // The end marker is the last thing written, give or take some padding.
-  if (!ascii(bytes.subarray(-4096)).includes('%%EOF')) throw new PdfError('unreadable');
+  const repaired = repairTree(doc);
   const pages = doc.getPages();
-  const count = doc.catalog.Pages().lookup(PDFName.of('Count'), PDFNumber).asNumber();
-  if (!pages.length || pages.length !== count) throw new PdfError('unreadable');
+  if (!pages.length || (repaired && !(await sameAsViewer(pdf, pages)))) {
+    throw new PdfError('damaged');
+  }
   for (const { node } of pages) {
     const contents = node.get(PDFName.Contents);
+    if (contents === undefined) continue;
     const resolved = doc.context.lookup(contents);
     const parts = resolved instanceof PDFArray ? resolved.asArray() : [contents];
-    if (parts.some((part) => part instanceof PDFRef && !doc.context.lookup(part))) {
-      throw new PdfError('unreadable');
-    }
+    const present = parts.filter((part) => {
+      const stream = doc.context.lookup(part);
+      if (stream === undefined || stream === PDFNull) return false;
+      if (!(stream instanceof PDFStream)) throw new PdfError('damaged');
+      return true;
+    });
+    if (present.length === parts.length) continue;
+    // A reference to nothing is allowed and draws nothing, unless the file has lost bytes.
+    if (!offsetsHold(bytes, end)) throw new PdfError('damaged');
+    node.set(PDFName.Contents, doc.context.obj(present));
   }
   return doc;
+}
+
+/** Why a file cannot be rewritten: `damaged` only if the viewer does show it. */
+async function refusal(pdf: Blob, cause: unknown): Promise<Error> {
+  const known = toPdfError(cause) as PdfError;
+  if (known.code === 'too-large') return known;
+  try {
+    const source = await openRaw(pdf);
+    const encrypted = await isEncrypted(source);
+    await closeRaw(source);
+    return new PdfError(readOnlyReason(pdf.size, encrypted) ?? 'damaged');
+  } catch (error) {
+    const unlocked = (error as PdfError).code === 'password';
+    return unlocked ? new PdfError('protected') : toPdfError(error);
+  }
+}
+
+export async function load(pdf: Blob): Promise<PDFDocument> {
+  const bytes = await readBytes(pdf, MAX_WRITE_BYTES);
+  try {
+    return await parse(pdf, bytes);
+  } catch (error) {
+    if (error instanceof EncryptedPDFError) {
+      throw new PdfError(readOnlyReason(pdf.size, true)!);
+    }
+    throw await refusal(pdf, error);
+  }
 }
 
 export async function save(doc: PDFDocument): Promise<Blob> {
@@ -84,6 +201,66 @@ export function geometry(page: PDFPage): PageGeometry {
     rotation: normalizeRotation(page.getRotation().angle),
     unit: unit instanceof PDFNumber && unit.asNumber() > 0 ? unit.asNumber() : 1,
   };
+}
+
+interface Frame {
+  /** What of the old content stays visible, and where it goes. */
+  box: { x: number; y: number; width: number; height: number };
+  matrix: Matrix;
+}
+
+/**
+ * Moves what each page draws into a form of its own. A graphics state left open there, or
+ * closed once too often, then cannot move what is drawn on the page afterwards; patterns
+ * come along too. Old content streams that no page draws any more are dropped.
+ */
+export async function isolate(
+  doc: PDFDocument,
+  pages: PDFPage[],
+  signal?: AbortSignal,
+  frame: (page: PDFPage) => Frame = (page) => ({
+    box: normalized(page.getMediaBox()),
+    matrix: [1, 0, 0, 1, 0, 0],
+  }),
+) {
+  const { context } = doc;
+  const streams = (node: PDFPageLeaf) => {
+    const contents = node.get(PDFName.Contents);
+    const list = context.lookup(contents);
+    return [contents, ...(list instanceof PDFArray ? list.asArray() : [])];
+  };
+  const replaced = new Set<unknown>();
+  for (const page of pages) {
+    await breathe(signal);
+    const { node } = page;
+    const { box, matrix } = frame(page);
+    if (!node.Contents()) continue;
+    streams(node).forEach((ref) => replaced.add(ref));
+    // pdf-lib adds to the list it is given, which other pages may share.
+    ownContents(node);
+    const bounds = {
+      left: box.x,
+      bottom: box.y,
+      right: box.x + box.width,
+      top: box.y + box.height,
+    };
+    const form = await doc.embedPage(page, bounds, [1, 0, 0, 1, 0, 0]);
+    await form.embed();
+    const group = node.get(PDFName.of('Group'));
+    if (group) context.lookup(form.ref, PDFStream).dict.set(PDFName.of('Group'), group);
+    // All three, which pdf-lib looks for when it next draws on the page.
+    const resources = { Font: {}, XObject: { Page: form.ref }, ExtGState: {} };
+    node.set(PDFName.of('Resources'), context.obj(resources));
+    const content = context.contentStream([
+      pushGraphicsState(),
+      concatTransformationMatrix(...matrix),
+      drawObject('Page'),
+      popGraphicsState(),
+    ]);
+    node.set(PDFName.Contents, context.obj([context.register(content)]));
+  }
+  for (const page of doc.getPages()) streams(page.node).forEach((ref) => replaced.delete(ref));
+  replaced.forEach((ref) => ref instanceof PDFRef && context.delete(ref));
 }
 
 /** Gives the page its own list of content streams, so that drawing on it changes no other. */

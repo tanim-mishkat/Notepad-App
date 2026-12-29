@@ -12,6 +12,7 @@ import { TopBarSlot } from '../ui/topBarSlot';
 
 const NoteEditor = lazy(() => import('../editors/note/NoteEditor'));
 const ImageScreen = lazy(() => import('../editors/image/ImageScreen'));
+const PdfScreen = lazy(() => import('../editors/pdf/PdfScreen'));
 const FileSummary = lazy(() => import('./FileSummary'));
 
 function FolderRedirect({ item }: { item: Item }) {
@@ -23,7 +24,7 @@ const VIEWERS: Record<Kind, ComponentType<{ item: Item }>> = {
   folder: FolderRedirect,
   note: NoteEditor,
   image: ImageScreen,
-  pdf: FileSummary,
+  pdf: PdfScreen,
   doc: FileSummary,
   sheet: FileSummary,
   file: FileSummary,

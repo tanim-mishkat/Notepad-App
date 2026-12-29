@@ -1,8 +1,9 @@
 // @vitest-environment node
-import { PDFDocument, PDFName } from '@cantoo/pdf-lib';
+import { PDFDocument, PDFName, PDFString, type PDFPage } from '@cantoo/pdf-lib';
 import { beforeAll, describe, expect, it } from 'vitest';
-import { assemble, info, open, readForm, resizePages } from '.';
+import { assemble, fillForm, info, open, readForm, resizePages } from '.';
 import { addLink, addWebLink, makeDoc, makePdf, toBlob, useFakeWorker, words } from './fixture';
+import { closeRaw, openRaw } from './pdfjs';
 import type { Rotation } from './types';
 
 beforeAll(useFakeWorker);
@@ -205,5 +206,170 @@ describe('resizePages', () => {
     ]) {
       await expect(resizePages(pdf, size)).rejects.toMatchObject({ code: 'invalid' });
     }
+  });
+});
+
+/** A link over the page's corner that does `what`. */
+function link(page: PDFPage, what: object) {
+  const { context } = page.doc;
+  const annot = context.obj({ Type: 'Annot', Subtype: 'Link', Rect: [0, 0, 10, 10], ...what });
+  page.node.addAnnot(context.register(annot));
+}
+
+const pageObjects = async (pdf: Blob) =>
+  (await load(pdf)).context
+    .enumerateIndirectObjects()
+    .filter(([, object]) => String(object).includes('/Type /Page\n')).length;
+
+const linked = async (pdf: Blob, page = 0) => {
+  const doc = await open(pdf);
+  const links = await doc.links(page);
+  doc.destroy();
+  return links.map((found) => found.url ?? found.page);
+};
+
+describe('assemble, what it must not bring along', () => {
+  const next = async (to: number) => {
+    const { doc } = await makeDoc([{}, {}, {}]);
+    const pages = doc.getPages();
+    link(pages[0], {
+      A: {
+        S: 'URI',
+        URI: PDFString.of('https://example.com/'),
+        Next: { S: 'GoTo', D: [pages[to].ref, PDFName.of('Fit')] },
+      },
+    });
+    return toBlob(await doc.save());
+  };
+
+  it.each([
+    ['left out', 2],
+    ['kept', 1],
+  ])('a second copy of a page that a chained action leads to, %s', async (_, to) => {
+    const out = await assemble([await next(to)], all(0, 2));
+    expect(await pageObjects(out)).toBe(2);
+    expect(await linked(out)).toEqual(['https://example.com/']);
+  });
+
+  it('a removed page that a widget action leads to', async () => {
+    const { doc } = await makeDoc([{}, { text: ['gone'] }]);
+    const [first, second] = doc.getPages();
+    const button = doc.getForm().createCheckBox('go');
+    button.addToPage(first, { x: 10, y: 10, width: 10, height: 10 });
+    const [widget] = button.acroField.getWidgets();
+    const chain = { S: 'GoTo', D: [second.ref, PDFName.of('Fit')] };
+    widget.dict.set(PDFName.of('PA'), doc.context.obj(chain));
+    const out = await assemble([toBlob(await doc.save())], all(0, 1));
+    expect(await pageObjects(out)).toBe(1);
+  });
+});
+
+describe('named destinations', () => {
+  it('follow their pages from a tree and from an old dictionary alike', async () => {
+    const { doc } = await makeDoc([{}, {}, {}]);
+    const [first, second, third] = doc.getPages();
+    const to = (page: PDFPage) => doc.context.obj([page.ref, PDFName.of('Fit')]);
+    doc.catalog.set(PDFName.of('Dests'), doc.context.obj({ old: to(second) }));
+    const names = [PDFString.of('new'), to(third)];
+    doc.catalog.set(PDFName.of('Names'), doc.context.obj({ Dests: { Names: names } }));
+    link(first, { Dest: PDFString.of('new') });
+    link(first, { Dest: PDFName.of('old') });
+    const out = await assemble(
+      [toBlob(await doc.save())],
+      [0, 2, 1].map((page) => ({ source: 0, page })),
+    );
+    expect(await linked(out)).toEqual([1, 2]);
+  });
+
+  it('do not freeze a document with thousands of links', { timeout: 60_000 }, async () => {
+    const { doc } = await makeDoc(Array.from({ length: 100 }, () => ({})));
+    const pages = doc.getPages();
+    const key = (i: number) => `d${String(i).padStart(5, '0')}`;
+    // Far more names than links: the scan for each link grew with both.
+    const names = Array.from({ length: 20_000 }, (_, i) => [
+      PDFString.of(key(i)),
+      doc.context.obj([pages[i % 100].ref, PDFName.of('Fit')]),
+    ]).flat();
+    doc.catalog.set(PDFName.of('Names'), doc.context.obj({ Dests: { Names: names } }));
+    for (let i = 0; i < 6000; i++) {
+      link(pages[i % 100], { Dest: PDFString.of(key((i * 4999) % 20_000)) });
+    }
+    const pdf = toBlob(await doc.save());
+    const start = performance.now();
+    const out = await assemble([pdf], all(0, 100));
+    // A second or two here; the scan took half a minute.
+    expect(performance.now() - start).toBeLessThan(10_000);
+    expect(await linked(out, 1)).toHaveLength(60);
+  });
+});
+
+describe('layers', () => {
+  const layered = async (off: 'list' | 'base') => {
+    const { doc } = await makeDoc();
+    const layer = doc.context.register(doc.context.obj({ Type: 'OCG', Name: PDFString.of(off) }));
+    const view = off === 'list' ? { OFF: [layer] } : { BaseState: 'OFF', ON: [] };
+    doc.catalog.set(PDFName.of('OCProperties'), doc.context.obj({ OCGs: [layer], D: view }));
+    return toBlob(await doc.save());
+  };
+
+  it.each([
+    ['list', 'base'],
+    ['base', 'list'],
+  ] as const)('stay hidden, merging %s with %s', async (one, two) => {
+    const out = await assemble(
+      [await layered(one), await layered(two)],
+      [...all(0, 1), ...all(1, 1)],
+    );
+    const doc = await openRaw(out);
+    const config = await doc.getOptionalContentConfig();
+    const shown = [...config].map(([, group]) => (group as { visible: boolean }).visible);
+    await closeRaw(doc);
+    expect(shown).toEqual([false, false]);
+  });
+});
+
+describe('resizePages, what points at a place', () => {
+  // A 300x400 page onto 600x800: twice the size, nothing shifted.
+  const size = { width: 600, height: 800 };
+
+  it('moves the destinations of links, bookmarks and names', async () => {
+    const { doc } = await makeDoc([{}, {}]);
+    const [first, second] = doc.getPages();
+    const to = (...how: (string | number | null)[]) =>
+      doc.context.obj([
+        second.ref,
+        ...how.map((part) => (typeof part === 'string' ? PDFName.of(part) : part)),
+      ]);
+    link(first, { Dest: to('XYZ', 10, 380, null) });
+    link(first, { A: { S: 'GoTo', D: to('FitH', 100) } });
+    const names = [PDFString.of('n'), to('FitR', 1, 2, 3, 4)];
+    doc.catalog.set(PDFName.of('Names'), doc.context.obj({ Dests: { Names: names } }));
+    const root = doc.context.nextRef();
+    const bookmark = doc.context.register(
+      doc.context.obj({ Title: PDFString.of('b'), Parent: root, Dest: to('FitV', 50) }),
+    );
+    doc.context.assign(root, doc.context.obj({ First: bookmark, Last: bookmark, Count: 1 }));
+    doc.catalog.set(PDFName.of('Outlines'), root);
+    const result = await load(await resizePages(toBlob(await doc.save()), size));
+    const found = result.context
+      .enumerateIndirectObjects()
+      .map(([, object]) => String(object))
+      .join('\n');
+    for (const moved of ['/XYZ 20 760 null', '/FitH 200', '/FitR 2 4 6 8', '/FitV 100']) {
+      expect(found).toContain(moved);
+    }
+  });
+
+  it('scales fixed field font sizes', async () => {
+    const { doc } = await makeDoc();
+    const field = doc.getForm().createTextField('t');
+    field.addToPage(doc.getPage(0), { x: 20, y: 20, width: 100, height: 20 });
+    field.setFontSize(9);
+    const out = await resizePages(toBlob(await doc.save()), size);
+    const redrawn = await fillForm(out, { t: 'sized' }, { flatten: true });
+    const shown = await open(redrawn);
+    const [item] = await shown.text(0);
+    shown.destroy();
+    expect(item.height).toBeCloseTo(18, 1);
   });
 });

@@ -1,5 +1,5 @@
 // @vitest-environment node
-import { PDFDocument } from '@cantoo/pdf-lib';
+import { decodePDFRawStream, PDFDocument, PDFRawStream } from '@cantoo/pdf-lib';
 import pdfMake from 'pdfmake/build/pdfmake';
 import courier from 'pdfmake/build/standard-fonts/Courier';
 import { beforeAll, describe, expect, it } from 'vitest';
@@ -20,7 +20,7 @@ import { convert, targetsFor } from '../../../convert/registry';
 import { fakeJpeg, makeDoc, makePdf, png, toBlob, useFakeWorker } from './fixture';
 import { readJpeg } from './jpeg';
 import { enqueue } from './queue';
-import { toPlainText } from './text';
+import { inReadingOrder, toPlainText, toTextItems } from './text';
 import { MAX_VIEW_BYTES, MAX_WRITE_BYTES, type TextItem } from './types';
 
 beforeAll(async () => {
@@ -67,7 +67,8 @@ describe('bad input', () => {
       const bytes = await doc.save({ useObjectStreams });
       for (const part of [0.99, 0.9, 0.6, 0.3, 0.05]) {
         const cut = toBlob(bytes.slice(0, Math.floor(bytes.length * part)));
-        expect(await code(assemble([cut], first))).toBe('unreadable');
+        // `damaged` where the viewer still shows something of it.
+        expect(['unreadable', 'damaged']).toContain(await code(assemble([cut], first)));
         // Viewing may recover what is there; if not, it says so.
         expect(['done', 'unreadable']).toContain(await code(info(cut)));
       }
@@ -354,5 +355,280 @@ describe('compress', () => {
     for (const options of [{ quality: 2 }, { maxDpi: 0 }]) {
       expect(await code(compress(pdf, { level: 'images', ...options }))).toBe('invalid');
     }
+  });
+});
+
+const ascii = (text: string) => [...text].map((c) => c.charCodeAt(0));
+
+/** `fakeJpeg` with more segments at its start. */
+async function withSegments(segments: [marker: number, data: number[]][]) {
+  const plain = new Uint8Array(await fakeJpeg(8, 8).arrayBuffer());
+  return new Blob([
+    plain.subarray(0, 2),
+    ...segments.map(
+      ([marker, data]) => new Uint8Array([0xff, marker, 0, data.length + 2, ...data]),
+    ),
+    plain.subarray(2),
+  ]);
+}
+
+describe('private data in a photo', () => {
+  const planted = (what: string) => ascii(`${what}SECRETPLACE`);
+  const jfif = [...ascii('JFIF\0'), 1, 2, 1, 0, 72, 0, 72];
+  const adobe = [...ascii('Adobe'), 0, 100, 0, 0, 0, 0, 1];
+
+  it('stays behind, whichever segment holds it', async () => {
+    const others = Array.from({ length: 15 }, (_, i): [number, number[]] => [
+      0xe1 + i,
+      planted(`APP${i + 1} `),
+    ]).filter(([marker]) => marker !== 0xee);
+    const jpeg = await withSegments([
+      // A 1x1 thumbnail inside JFIF itself, and one in its extension.
+      [0xe0, [...jfif, 1, 1, ...planted('')]],
+      [0xe0, planted('JFXX\0')],
+      [0xe0, planted('APP0 ')],
+      ...others,
+      [0xee, [...adobe, ...planted('')]],
+      [0xfe, planted('comment ')],
+      [0xf0, planted('JPG0 ')],
+    ]);
+    const out = await imagesToPdf([jpeg], { page: 'fit' });
+    const text = new TextDecoder('latin1').decode(await out.arrayBuffer());
+    expect(text).not.toContain('SECRETPLACE');
+    // What says how to read the colours stays.
+    expect(text).toContain('JFIF');
+    expect(text).toContain('Adobe');
+  });
+
+  it('tells how a JPEG is coded', async () => {
+    for (const marker of [0xc0, 0xc2, 0xc3, 0xc9]) {
+      const bytes = new Uint8Array(await fakeJpeg(8, 8).arrayBuffer());
+      bytes[bytes.findIndex((byte, i) => byte === 0xc0 && bytes[i - 1] === 0xff)] = marker;
+      expect(readJpeg(bytes)?.frame).toBe(marker - 0xc0);
+    }
+  });
+
+  // Where a PDF's picture space, 0 to 1 each way, goes on an upright 40x20 photo.
+  it.each([
+    [1, [40, 0, 0, 20, 0, 0]],
+    [2, [-40, 0, 0, 20, 40, 0]],
+    [3, [-40, 0, 0, -20, 40, 20]],
+    [4, [40, 0, 0, -20, 0, 20]],
+    [5, [0, -40, -20, 0, 20, 40]],
+    [6, [0, -40, 20, 0, 0, 40]],
+    [7, [0, 40, 20, 0, 0, 0]],
+    [8, [0, 40, -20, 0, 20, 0]],
+  ])('is turned as EXIF orientation %i says', async (orientation, matrix) => {
+    const out = await imagesToPdf([fakeJpeg(40, 20, orientation)], { page: 'fit' });
+    const sideways = orientation > 4;
+    expect((await info(out)).pages[0]).toMatchObject({
+      width: sideways ? 20 : 40,
+      height: sideways ? 40 : 20,
+    });
+    const page = (await PDFDocument.load(await out.arrayBuffer())).getPage(0);
+    const streams = page.node.normalizedEntries().Contents!.asArray();
+    const drawn = streams
+      .map((ref) => page.doc.context.lookup(ref) as PDFRawStream)
+      .filter((stream) => stream instanceof PDFRawStream)
+      .map((stream) => new TextDecoder().decode(decodePDFRawStream(stream).decode()))
+      .join('\n');
+    expect(drawn).toContain(`${matrix.join(' ')} cm`);
+  });
+});
+
+describe('characters', () => {
+  const read = (...strings: string[]) => {
+    const items: TextItem[] = [];
+    const raw = strings.map((str) => ({ str, width: 10, transform: [10, 0, 0, 10, 0, 0] }));
+    toTextItems(raw, {}, [1, 0, 0, -1, 0, 100], 1, items);
+    return items.map((item) => item.text);
+  };
+
+  it('drops control characters', () => {
+    expect(read('nul\0in\x07side\x7f\x9f', 'a\tb', '\x01', '\ufeffc')).toEqual([
+      'nulinside',
+      'a b',
+      'c',
+    ]);
+  });
+
+  it('gives ligatures, Arabic forms and radicals as the usual characters', () => {
+    expect(read('o\ufb03ce \ufb02at', '\ufe8d\ufefb', '\ufb50', '\u2f00\u2ef3')).toEqual([
+      'office flat',
+      '\u0627\u0644\u0627',
+      '\u0671',
+      '\u4e00\u9f9f',
+    ]);
+    // Other compatibility characters keep their meaning.
+    expect(read('x\u00b2 \u2460 \uff21')).toEqual(['x\u00b2 \u2460 \uff21']);
+  });
+
+  it.each([
+    ['\u05e9\u05dc\u05d5\u05dd', '2024'],
+    ['\u05d0', '1.5'],
+  ])('reads a right-to-left line ending in a number from the right', (word, number) => {
+    const run = (text: string, x: number, dir: 'ltr' | 'rtl'): TextItem => ({
+      text,
+      x,
+      y: 100,
+      width: 30,
+      height: 12,
+      angle: 0,
+      dir,
+      endOfLine: false,
+    });
+    expect(toPlainText([run(word, 100, 'rtl'), run(number, 40, 'ltr')])).toBe(`${word} ${number}`);
+  });
+
+  it('leaves bare addresses alone in Markdown', async () => {
+    const pdf = await makePdf([{ text: ['see https://a.test/b_c_d, www.a.test/e_f and g_h'] }]);
+    const md = await convert(new File([pdf], 'a.pdf'), 'md');
+    expect(await md.text()).toBe('see https://a.test/b_c_d, www.a.test/e_f and g\\_h\n');
+  });
+});
+
+describe('right-to-left lines', () => {
+  /** Runs as a file shows them, from the left, each as wide as its characters. */
+  const shown = (...texts: string[]) => {
+    let x = 0;
+    return texts.map((text): TextItem => {
+      const width = text.length * 6;
+      const item: TextItem = {
+        text,
+        x,
+        y: 100,
+        width,
+        height: 12,
+        angle: 0,
+        dir: /[\u0590-\u06FF]/.test(text) ? 'rtl' : 'ltr',
+        endOfLine: false,
+      };
+      x += width;
+      return item;
+    });
+  };
+  const read = (items: TextItem[]) =>
+    inReadingOrder(items)
+      .map((item) => item.text)
+      .join('');
+  /** Right-to-left characters as they lie on the page: the last one leftmost. */
+  const glyphs = (word: string) => [...word].reverse();
+
+  const inCairo = 'في القاهرة';
+  const weather = 'מזג האוויר';
+
+  it.each([
+    ['one item a glyph', [...glyphs(inCairo)], inCairo],
+    ['one item a word', ['.', 'האוויר', ' ', 'מזג'], `${weather}.`],
+    ['a number at its end', ['2024', ' ', 'שלום'], 'שלום 2024'],
+    ['a number range', ['.', '2019', '-', '2020', ' ', 'שנים'], 'שנים 2019-2020.'],
+    [
+      'an address longer than its words',
+      ['https', '://', 'example', '.', 'com', '/', 'path', ' ', 'ראה'],
+      'ראה https://example.com/path',
+    ],
+    ['Latin words inside', ['סוף', ' ', 'New', ' ', 'York', ' ', 'עיר'], 'עיר New York סוף'],
+    [
+      'one Arabic word in English',
+      ['the ', 'word ', ...glyphs('قلم'), ' means pen'],
+      'the word قلم means pen',
+    ],
+    [
+      'two Hebrew words and a number in English',
+      ['say ', 'ב', ' ', '12', ' ', 'א', ' now'],
+      'say א 12 ב now',
+    ],
+    ['two numbers apart', ['2020', ' ', '-', ' ', '2019', ' ', 'שנים'], 'שנים 2019 - 2020'],
+    [
+      'a range drawn end first, in one run',
+      ['2020-2019', ' ', ...glyphs(inCairo)],
+      `${inCairo} 2019-2020`,
+    ],
+    ['a range in Hebrew, as drawn', ['2019-2020', ' ', 'בשנים'], 'בשנים 2019-2020'],
+    [
+      'a range drawn end first, in pieces',
+      ['2020', '-', '2019', ' ', ...glyphs(inCairo)],
+      `${inCairo} 2019-2020`,
+    ],
+    ['a stop in one run with a number', ['.1,000', ' ', 'מתוך'], 'מתוך 1,000.'],
+    ['mirrored brackets', ['.', '(', 'בקיץ', ')', ' ', 'אתמול'], 'אתמול (בקיץ).'],
+    ['a percentage in Arabic', ['%', '12.5', ' ', ...glyphs('من')], 'من 12.5%'],
+  ])('reads %s', (_, visual, logical) => {
+    const items = shown(...visual);
+    expect(read(items)).toBe(logical);
+    expect(toPlainText(inReadingOrder(items))).toBe(logical);
+    // Every run keeps its own place.
+    expect(new Set(inReadingOrder(items).map((item) => item.x))).toEqual(
+      new Set(items.map((item) => item.x)),
+    );
+  });
+
+  it('keeps lines in their order, each ending where it now ends', () => {
+    const first = shown('ב', ' ', 'א');
+    first[2].endOfLine = true;
+    const second = shown('ד', ' ', 'ג').map((item) => ({ ...item, y: 130 }));
+    const items = inReadingOrder([...first, ...second]);
+    expect(items.map((item) => item.text).join('')).toBe('א בג ד');
+    expect(items.map((item) => item.endOfLine)).toEqual([false, false, true, false, false, false]);
+  });
+
+  it('gives a space to a gap without one', () => {
+    const items = shown('ב', 'א').map((item, i) => ({ ...item, x: i * 30 }));
+    expect(toPlainText(inReadingOrder(items))).toBe('א ב');
+  });
+
+  it('leaves other lines as the file has them', () => {
+    const items = shown('Hello', ' ', 'world', '2024').reverse();
+    expect(inReadingOrder(items)).toEqual(items);
+  });
+
+  it('works along a turned line', () => {
+    const items = shown('ב', ' ', 'א').map((item) => ({ ...item, x: 100, y: item.x, angle: 90 }));
+    expect(read(items)).toBe('א ב');
+  });
+});
+
+describe('large input', () => {
+  it('takes a stroke of 70,000 points and thousands of highlights', async () => {
+    const stroke = Array.from({ length: 70_000 }, (_, i): [number, number] => [
+      i % 300,
+      (i / 300) % 400,
+    ]);
+    const rects = Array.from({ length: 40_000 }, () => ({ x: 1, y: 1, width: 5, height: 5 }));
+    const out = await applyMarks(await makePdf(), [
+      { type: 'ink', page: 0, points: [stroke], width: 1, color: '#000000' },
+      { type: 'highlight', page: 0, rects, color: '#ffff00' },
+    ]);
+    expect((await info(out)).pages).toHaveLength(1);
+  });
+});
+
+describe('a file from another writer', () => {
+  const made = () =>
+    pdfMake
+      .createPdf({
+        content: [
+          { text: 'first page', pageBreak: 'after' },
+          { text: 'a link', link: 'https://example.com/', pageBreak: 'after' },
+          { text: 'third page' },
+        ],
+        defaultStyle: { font: 'Courier' },
+      })
+      .getBlob();
+
+  it('is read, reordered, resized and marked', async () => {
+    const pdf = await made();
+    const order = [2, 0, 1].map((page) => ({ source: 0, page }));
+    const reordered = await assemble([pdf], order);
+    expect(await extractText(reordered)).toEqual(['third page', 'first page', 'a link']);
+    const doc = await open(await resizePages(reordered, 'letter'));
+    // pdfmake gives each run of the text a link of its own.
+    const urls = (await doc.links(2)).map((link) => link.url);
+    expect(new Set(urls)).toEqual(new Set(['https://example.com/']));
+    doc.destroy();
+    const marked = await applyMarks(reordered, [
+      { type: 'text', page: 1, x: 100, y: 300, text: 'added', size: 12, color: '#000000' },
+    ]);
+    expect((await extractText(marked))[1]).toBe('first page\n\nadded');
   });
 });

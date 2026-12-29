@@ -106,6 +106,23 @@ describe('the PDF engine', () => {
       ].map((target) => `${file} -> ${target}`);
     });
     expect(leaks).toEqual([]);
+
+    // The screens that use it, each behind its own import().
+    const lazy = (file: string, target: string) => sources[file]!.includes(`import('${target}')`);
+    expect(lazy('/src/app/ItemScreen.tsx', '../editors/pdf/PdfScreen')).toBe(true);
+    expect(lazy('/src/app/KindScreen.tsx', '../editors/pdf/CombineSheet')).toBe(true);
+    expect(lazy('/src/files/FilesScreen.tsx', '../editors/pdf/CombineSheet')).toBe(true);
+  });
+
+  it('is caught when a screen outside imports it with the page', () => {
+    const file = '/src/app/Probe.tsx';
+    sources[file] = "import PdfScreen from '../editors/pdf/PdfScreen';";
+    expect(loadedWith(file).files).toEqual(['/src/editors/pdf/PdfScreen.tsx']);
+    // And the screen itself does load the engine, so such an import would bring it along.
+    const files = new Set(['/src/editors/pdf/PdfScreen.tsx']);
+    for (const next of files) loadedWith(next).files.forEach((target) => files.add(target));
+    expect([...files]).toContain('/src/editors/pdf/engine/index.ts');
+    delete sources[file];
   });
 
   it('loads no library until one is needed', () => {

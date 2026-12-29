@@ -1,8 +1,18 @@
 // The PDF engine where the unit tests cannot go: pdf.js drawing pages, its worker and files,
 // canvases, decoders.
-import { degrees, PDFDocument, PDFName, PDFString, rgb, StandardFonts } from '@cantoo/pdf-lib';
+import {
+  degrees,
+  PDFDocument,
+  PDFName,
+  PDFRawStream,
+  PDFString,
+  rgb,
+  StandardFonts,
+  TextAlignment,
+} from '@cantoo/pdf-lib';
 import {
   applyMarks,
+  assemble,
   compress,
   extractText,
   fillForm,
@@ -196,7 +206,481 @@ const stamp = () => perPixel(40, 20, (x) => (x < 20 ? [255, 0, 0] : [0, 0, 255])
 const near = (check: Check, got: ArrayLike<number>, want: RGB, what: string, tolerance = 12) =>
   check(distance(got, want) <= tolerance, `${what}: ${Array.from(got).join()} not ${want.join()}`);
 
+const outcome = (job: Promise<unknown>) =>
+  Promise.race([
+    job.then(
+      () => 'done',
+      // A DOMException has a numeric `code` of its own.
+      (error: { name: string; code?: unknown }) =>
+        typeof error.code === 'string' ? error.code : error.name,
+    ),
+    new Promise<string>((resolve) => setTimeout(() => resolve('stuck'), 20_000)),
+  ]);
+
+/** Content that leaves the graphics state other than it found it. */
+function unbalanced(content: string): [string, string][] {
+  const half = '0.5 0 0 0.5 0 0 cm';
+  return [
+    ['nothing wrong', content],
+    ['open q', `q ${half}\n${content}`],
+    ['cm then q', `0.5 0 0 0.5 30 30 cm q\n${content}`],
+    ['two q', `q ${half} q 0.5 0 0 0.5 50 50 cm\n${content}`],
+    ['extra Q', `Q ${half}\n${content}`],
+    ['extra Q at the end', `${content}Q Q ${half}`],
+    ['cm left over', `${half}\n${content}`],
+    ['open clip', `q 0 0 5 5 re W n\n${content}`],
+    ['open BT', `${content}BT /F1 10 Tf 1 0 0 1 90 90 Tm (x) Tj`],
+  ];
+}
+
+/** A matrix profile with the primaries of Display P3 and a gamma of 2.2. */
+function p3Profile() {
+  const fixed = (n: number) => {
+    const value = Math.round(n * 65536) >>> 0;
+    return [value >>> 24, (value >>> 16) & 255, (value >>> 8) & 255, value & 255];
+  };
+  const long = (n: number) => [n >>> 24, (n >>> 16) & 255, (n >>> 8) & 255, n & 255];
+  const ascii = (text: string) => [...text].map((c) => c.charCodeAt(0));
+  const xyz = (...values: number[]) => [...ascii('XYZ '), 0, 0, 0, 0, ...values.flatMap(fixed)];
+  const curve = [...ascii('curv'), 0, 0, 0, 0, ...long(1), 2, 0x33, 0, 0];
+  const tags: [string, number[]][] = [
+    ['wtpt', xyz(0.9642, 1, 0.8249)],
+    ['rXYZ', xyz(0.51512, 0.2412, -0.00105)],
+    ['gXYZ', xyz(0.29198, 0.69225, 0.04189)],
+    ['bXYZ', xyz(0.1571, 0.06657, 0.78407)],
+    ['rTRC', curve],
+    ['gTRC', curve],
+    ['bTRC', curve],
+  ];
+  let offset = 128 + 4 + tags.length * 12;
+  const table = tags.flatMap(([name, data]) => {
+    const entry = [...ascii(name), ...long(offset), ...long(data.length)];
+    offset += data.length;
+    return entry;
+  });
+  const header = [
+    ...long(offset),
+    ...long(0),
+    ...long(0x02100000),
+    ...ascii('mntrRGB XYZ '),
+    ...new Array<number>(12).fill(0),
+    ...ascii('acsp'),
+    ...new Array<number>(28).fill(0),
+    ...[0.9642, 1, 0.8249].flatMap(fixed),
+  ];
+  header.push(...new Array<number>(128 - header.length).fill(0));
+  return new Uint8Array([...header, ...long(tags.length), ...table, ...tags.flatMap(([, d]) => d)]);
+}
+
+/** `png` with a colour profile: its numbers then mean other colours. */
+async function withProfile(png: Blob, profile: Uint8Array<ArrayBuffer>) {
+  const bytes = new Uint8Array(await png.arrayBuffer());
+  const view = new DataView(bytes.buffer);
+  const packed = new Response(
+    new Blob([profile]).stream().pipeThrough(new CompressionStream('deflate')),
+  );
+  const chunk = (type: string, data: number[]) => {
+    const body = [...[...type].map((c) => c.charCodeAt(0)), ...data];
+    let crc = 0xffffffff;
+    for (const byte of body) {
+      crc ^= byte;
+      for (let k = 0; k < 8; k++) crc = crc & 1 ? 0xedb88320 ^ (crc >>> 1) : crc >>> 1;
+    }
+    const long = (n: number) => [n >>> 24, (n >>> 16) & 255, (n >>> 8) & 255, n & 255];
+    return new Uint8Array([...long(data.length), ...body, ...long((crc ^ 0xffffffff) >>> 0)]);
+  };
+  const iccp = [112, 51, 0, 0, ...new Uint8Array(await packed.arrayBuffer())];
+  const parts: Uint8Array<ArrayBuffer>[] = [bytes.subarray(0, 8)];
+  for (let at = 8; at < bytes.length; at += 12 + view.getUint32(at)) {
+    const type = String.fromCharCode(...bytes.subarray(at + 4, at + 8));
+    // These would speak against the profile.
+    if (!['sRGB', 'gAMA', 'cHRM', 'iCCP'].includes(type)) {
+      parts.push(bytes.subarray(at, at + 12 + view.getUint32(at)));
+    }
+    if (type === 'IHDR') parts.push(chunk('iCCP', iccp));
+  }
+  return new Blob(parts, { type: 'image/png' });
+}
+
 export const pdfCases: Record<string, Case> = {
+  async 'pdf documents at once'(check) {
+    const long = await open(await gridPdf(Array.from({ length: 14 }, () => 0)));
+    const canvas = document.createElement('canvas');
+    const drawn = (page: number) => outcome(long.render(page, canvas, 1));
+    const short = await gridPdf([0]);
+    const other = await open(short);
+    const states = [await drawn(4)];
+    await info(short);
+    states.push(await drawn(13));
+    const [picture, packed, text, mine] = await Promise.all([
+      outcome(pageToImage(short, 0, { format: 'png', dpi: 72 })),
+      outcome(compress(await gridPdf([0, 0, 0]), { level: 'raster' })),
+      outcome(extractText(short)),
+      drawn(9),
+    ]);
+    states.push(picture, packed, text, mine, await drawn(12), await outcome(long.links(11)));
+    states.push(await outcome(long.text(10)), await outcome(other.render(0, canvas, 1)));
+    check(
+      states.every((state) => state === 'done'),
+      states.join(),
+    );
+    other.destroy();
+    long.destroy();
+    canvas.width = canvas.height = 0;
+  },
+
+  // A hidden tab gets no animation frames. Pictures that are saved must not wait for one.
+  async 'pdf pictures in a hidden tab'(check) {
+    const pdf = await gridPdf([0, 90]);
+    const doc = await open(pdf);
+    const real = window.requestAnimationFrame;
+    window.requestAnimationFrame = () => 0;
+    try {
+      const options = { format: 'jpeg', dpi: 150 } as const;
+      const single = await outcome(pageToImage(pdf, 0, options));
+      check(single === 'done', `pageToImage ${single}`);
+      const fromHandle = await outcome(doc.image(1, options));
+      check(fromHandle === 'done', `image() ${fromHandle}`);
+      const packed = await outcome(compress(pdf, { level: 'raster' }));
+      check(packed === 'done', `raster compress ${packed}`);
+    } finally {
+      window.requestAnimationFrame = real;
+    }
+    doc.destroy();
+  },
+
+  async 'pdf image of a page'(check) {
+    const pdf = await gridPdf([0, 90]);
+    const doc = await open(pdf);
+    const blob = await doc.image(1, { format: 'png', dpi: 72 });
+    const picture = await read(blob);
+    check(blob.type === 'image/png', blob.type);
+    check(picture.width === 200 && picture.height === 150, `${picture.width}x${picture.height}`);
+    near(check, picture.at(10, 10), gridAt(90, 10, 10)!, 'corner');
+    const controller = new AbortController();
+    const aborted = outcome(doc.image(0, { format: 'jpeg', dpi: 72 }, controller.signal));
+    controller.abort();
+    check((await aborted) === 'AbortError', 'not aborted');
+    const missing = await outcome(doc.image(2, { format: 'jpeg', dpi: 72 }));
+    check(missing === 'invalid', missing);
+    doc.destroy();
+    const closed = await outcome(doc.image(0, { format: 'jpeg', dpi: 72 }));
+    check(closed === 'unreadable', `after destroy ${closed}`);
+    // A job that never ends would hold up every write behind it.
+    const going = await open(pdf);
+    const canvas = document.createElement('canvas');
+    const jobs = [
+      going.image(0, { format: 'png', dpi: 150 }),
+      going.text(0),
+      going.links(1),
+      going.render(1, canvas, 1),
+    ].map(outcome);
+    going.destroy();
+    const ends = await Promise.all(jobs);
+    check(!ends.includes('stuck'), `destroyed while working: ${ends.join()}`);
+  },
+
+  async 'pdf marks, unbalanced content'(check) {
+    const doc = await PDFDocument.create();
+    const font = await doc.embedFont(StandardFonts.Helvetica);
+    const cases = unbalanced('0.5 g 100 100 50 50 re f\n');
+    for (const [i, [, content]] of cases.entries()) {
+      const page = doc.addPage([200, 200]);
+      page.node.set(PDFName.of('Contents'), doc.context.register(doc.context.stream(content)));
+      page.node.setFontDictionary(PDFName.of('F1'), font.ref);
+      const field = doc.getForm().createTextField(`f${i}`);
+      field.addToPage(page, {
+        x: 20,
+        y: 20,
+        width: 100,
+        height: 20,
+        borderWidth: 0,
+        backgroundColor: rgb(0, 0, 1),
+      });
+    }
+    const pdf = toBlob(await doc.save());
+    const marked = await applyMarks(
+      pdf,
+      cases.map((_, page): Mark => ({
+        type: 'shape',
+        page,
+        shape: 'rect',
+        x: 20,
+        y: 30,
+        width: 40,
+        height: 20,
+        stroke: '#00ff00',
+        strokeWidth: 0,
+        fill: '#00ff00',
+      })),
+    );
+    const flattened = await fillForm(pdf, {}, { flatten: true });
+    for (const [page, [name]] of cases.entries()) {
+      const [before, after, flat] = [
+        await draw(pdf, page),
+        await draw(marked, page),
+        await draw(flattened, page),
+      ];
+      near(check, after.at(40, 40), [0, 255, 0], `${name}: mark`);
+      near(check, flat.at(70, 170), [0, 0, 255], `${name}: flattened field`);
+      let changed = 0;
+      for (let y = 0; y < 200; y++) {
+        for (let x = 0; x < 200; x++) {
+          if (x >= 19 && x <= 61 && y >= 29 && y <= 51) continue;
+          if (distance(before.at(x, y), after.at(x, y)) > 40) changed++;
+        }
+      }
+      check(changed === 0, `${name}: ${changed} pixels changed outside the mark`);
+    }
+  },
+
+  async 'pdf marks over a filled field'(check) {
+    const doc = await PDFDocument.create();
+    const page = doc.addPage([300, 200]);
+    const field = doc.getForm().createTextField('name');
+    field.addToPage(page, {
+      x: 20,
+      y: 100,
+      width: 240,
+      height: 50,
+      backgroundColor: rgb(1, 1, 0.8),
+    });
+    const pdf = toBlob(await doc.save());
+    const mark: Mark = {
+      type: 'text',
+      page: 0,
+      x: 40,
+      y: 60,
+      text: 'SIGNED HERE',
+      size: 30,
+      color: '#ff0000',
+    };
+    const red = async (blob: Blob) => {
+      const picture = await draw(blob);
+      let count = 0;
+      for (let y = 55; y < 95; y++) {
+        for (let x = 40; x < 240; x++) {
+          if (distance(picture.at(x, y), [255, 0, 0]) < 60) count++;
+        }
+      }
+      return count;
+    };
+    const under = await red(await applyMarks(pdf, [mark]));
+    const over = await red(await applyMarks(pdf, [mark], { flatten: true }));
+    check(under === 0 && over > 300, `${under} red pixels without flattening, ${over} with`);
+  },
+
+  async 'pdf field, any script aligned'(check) {
+    const doc = await PDFDocument.create();
+    const page = doc.addPage([300, 200]);
+    const field = doc.getForm().createTextField('t');
+    field.addToPage(page, { x: 20, y: 100, width: 260, height: 40, borderWidth: 0 });
+    field.setAlignment(TextAlignment.Right);
+    field.acroField.setDefaultAppearance('/Helv 18 Tf 1 0 0 rg');
+    field.acroField.getWidgets()[0].setDefaultAppearance('/Helv 18 Tf 1 0 0 rg');
+    const pdf = toBlob(await doc.save());
+    const picture = await draw(await fillForm(pdf, { t: 'বাংলা' }, { flatten: true }));
+    const red = (from: number, to: number) => {
+      let count = 0;
+      for (let y = 60; y < 100; y++) {
+        for (let x = from; x < to; x++) {
+          const [r, g, b] = picture.at(x, y);
+          if (r > 180 && g < 120 && b < 120) count++;
+        }
+      }
+      return count;
+    };
+    const [left, right] = [red(20, 150), red(150, 280)];
+    check(left === 0 && right > 40, `${left} red pixels on the left, ${right} on the right`);
+  },
+
+  async 'pdf from a wide-gamut PNG'(check, note) {
+    const { canvas, ctx } = canvasOf(40, 40);
+    ctx.fillStyle = 'rgb(234, 51, 35)';
+    ctx.fillRect(0, 0, 40, 40);
+    const png = await withProfile(await encode(canvas, 'image/png'), p3Profile());
+    // What this browser makes of the profile: P3's numbers for sRGB red, if it reads it.
+    const want = Array.from((await read(png)).at(20, 20).slice(0, 3)) as unknown as RGB;
+    note(`the browser shows ${want.join()}`);
+    const picture = await draw(await imagesToPdf([png], { page: 'fit' }));
+    near(check, picture.at(20, 20), want, 'colour in the PDF', 6);
+  },
+
+  async 'pdf from odd JPEGs'(check) {
+    const good = new Uint8Array(await (await photo(64, 48)).arrayBuffer());
+    const at = (marker: number) =>
+      good.findIndex((byte, i) => byte === marker && good[i - 1] === 0xff);
+    const coded = (marker: number) => {
+      const bytes = good.slice();
+      bytes[at(0xc0)] = marker;
+      return new Blob([bytes]);
+    };
+    const after = 4 + ((good[4] << 8) | good[5]);
+    const inputs = {
+      'no end marker': new Blob([good.subarray(0, -2)]),
+      'stray bytes': new Blob([good.subarray(0, after), new Uint8Array(2), good.subarray(after)]),
+    };
+    for (const [name, blob] of Object.entries(inputs)) {
+      const made = await imagesToPdf([blob], { page: 'fit' }).catch((error: Error) => error);
+      if (made instanceof Error) check(false, `${name}: ${made.message}`);
+      else check((await info(made)).pages[0].width === 64, name);
+    }
+    // Lossless and arithmetic coding, which no PDF reader is sure to know: re-encoded if the
+    // browser can read them, never embedded as they are.
+    for (const marker of [0xc3, 0xc9]) {
+      const name = `frame ${marker.toString(16)}`;
+      const made = await imagesToPdf([coded(marker)], { page: 'fit' }).catch(
+        (error: Error & { code?: string }) => error.code ?? error.message,
+      );
+      if (typeof made === 'string') {
+        check(made === 'bad-image', `${name}: ${made}`);
+        continue;
+      }
+      const loaded = await PDFDocument.load(await made.arrayBuffer());
+      const kept = loaded.context
+        .enumerateIndirectObjects()
+        .map(([, object]) => object)
+        .filter((object): object is PDFRawStream => object instanceof PDFRawStream)
+        .filter((object) => String(object.dict.get(PDFName.of('Subtype'))) === '/Image')
+        .map((image) => image.contents);
+      const frames = kept.map((jpeg) =>
+        jpeg.find((byte, i) => jpeg[i - 1] === 0xff && byte >= 0xc0 && byte <= 0xc2),
+      );
+      check(kept.length === 1 && frames[0] !== undefined, `${name} was embedded as it is`);
+    }
+  },
+
+  async 'pdf compress, soft masks'(check) {
+    const doc = await PDFDocument.create();
+    const { context } = doc;
+    const jpeg = new Uint8Array(await (await photo(1200, 1600)).arrayBuffer());
+    const picture = (mask: object) => {
+      const soft = context.register(
+        context.stream(greyJpeg(512), {
+          Type: 'XObject',
+          Subtype: 'Image',
+          Width: 512,
+          Height: 512,
+          BitsPerComponent: 8,
+          ColorSpace: 'DeviceGray',
+          Filter: 'DCTDecode',
+          ...mask,
+        }),
+      );
+      return context.register(
+        context.stream(jpeg, {
+          Type: 'XObject',
+          Subtype: 'Image',
+          Width: 1200,
+          Height: 1600,
+          BitsPerComponent: 8,
+          ColorSpace: 'DeviceRGB',
+          Filter: 'DCTDecode',
+          SMask: soft,
+        }),
+      );
+    };
+    const page = doc.addPage([300, 400]);
+    page.node.setXObject(PDFName.of('Plain'), picture({}));
+    page.node.setXObject(PDFName.of('Matted'), picture({ Matte: [0, 0, 0] }));
+    const pdf = toBlob(await doc.save());
+    const { blob, changed } = await compress(pdf, { level: 'images', maxDpi: 96 });
+    check(changed, 'nothing was compressed');
+    const images = async (file: Blob) => {
+      const loaded = await PDFDocument.load(await file.arrayBuffer());
+      const objects = loaded.getPage(0).node.Resources()!.lookup(PDFName.of('XObject'));
+      return ['Plain', 'Matted'].map((name) => {
+        const image = (objects as unknown as { lookup(key: PDFName): PDFRawStream }).lookup(
+          PDFName.of(name),
+        );
+        const mask = image.dict.lookup(PDFName.of('SMask')) as PDFRawStream | undefined;
+        return { image, mask };
+      });
+    };
+    const [before, after] = [await images(pdf), await images(blob)];
+    const same = (a?: PDFRawStream, b?: PDFRawStream) =>
+      !!a && !!b && a.contents.join() === b.contents.join();
+    check(!same(before[0].image, after[0].image), 'the masked picture was not recompressed');
+    check(!!after[0].mask, 'the mask was dropped');
+    check(same(before[0].mask, after[0].mask), 'the mask was rewritten');
+    check(
+      String(after[0].mask?.dict.get(PDFName.of('ColorSpace'))) === '/DeviceGray',
+      'the mask is no longer grey',
+    );
+    check(same(before[1].image, after[1].image), 'a picture with a matte was rewritten');
+    check(same(before[1].mask, after[1].mask), 'its mask was rewritten');
+  },
+
+  async 'pdf assemble, and encrypted'(check) {
+    const doc = await PDFDocument.create();
+    const [first] = [doc.addPage([200, 300]), doc.addPage([200, 300])];
+    const link = {
+      Type: 'Annot',
+      Subtype: 'Link',
+      Rect: [10, 10, 60, 30],
+      A: { Type: 'Action', S: 'URI', URI: PDFString.of('https://example.com/') },
+    };
+    first.node.addAnnot(doc.context.register(doc.context.obj(link)));
+    doc
+      .getForm()
+      .createTextField('name')
+      .addToPage(first, { x: 20, y: 100, width: 80, height: 20 });
+    const pdf = toBlob(await doc.save());
+    const out = await assemble(
+      [pdf],
+      [1, 0].map((page) => ({ source: 0, page })),
+    );
+    const shown = await open(out);
+    const links = await shown.links(1);
+    shown.destroy();
+    check(links[0]?.url === 'https://example.com/', `links ${JSON.stringify(links)}`);
+    const fields = await readForm(out);
+    check(fields[0]?.name === 'name' && fields[0].page === 1, `fields ${JSON.stringify(fields)}`);
+    const locked = await PDFDocument.load(await pdf.arrayBuffer());
+    await locked.encrypt({ ownerPassword: 'owner', permissions: {} });
+    const secret = toBlob(await locked.save());
+    check((await info(secret)).readOnly === 'protected', 'not read only');
+    const state = await outcome(assemble([secret], [{ source: 0, page: 0 }]));
+    check(state === 'protected', `encrypted: ${state}`);
+  },
+
+  async 'pdf right to left, printed'(check, note) {
+    const print = (window as { printedPdf?: () => Promise<number[]> }).printedPdf;
+    if (!print) return;
+    const pdf = toBlob(new Uint8Array(await print()));
+    // The font gives its own form of heh for the usual one.
+    const text = (await extractText(pdf)).join('\n').replace(/\u06BE/g, '\u0647');
+    const phrases = [
+      'في القاهرة',
+      'מזג האוויר נעים היום',
+      'The word قلم means pen',
+      'في الأعوام 2019-2020 راجع https://example.com/a-b الآن.',
+      'ביקרתי ב New York אתמול (בקיץ).',
+      '(שלום עולם)',
+    ];
+    const missing = phrases.filter((phrase) => !text.includes(phrase));
+    check(missing.length === 0, `not read as written: ${missing.join(' | ')}`);
+    if (missing.length) note(JSON.stringify(text));
+  },
+
+  // A file from a writer other than the one used here. Only where the browser can print.
+  async 'pdf printed by the browser'(check) {
+    const print = (window as { printedPdf?: () => Promise<number[]> }).printedPdf;
+    if (!print) return;
+    const pdf = toBlob(new Uint8Array(await print()));
+    const pages = (await info(pdf)).pages.length;
+    check(pages === 2, `${pages} pages`);
+    check((await extractText(pdf))[1].includes('office'), 'the second page was not read');
+    const order = [1, 0].map((page) => ({ source: 0, page }));
+    const out = await assemble([pdf], order);
+    const [before, after] = [await draw(pdf, 1), await draw(out, 0)];
+    check(difference(before, after).off === 0, 'the page looks different once moved');
+    const doc = await open(out);
+    const links = await doc.links(1);
+    doc.destroy();
+    check(links[0]?.url === 'https://example.com/', `links ${JSON.stringify(links)}`);
+  },
+
   async 'pdf render, turned'(check, note) {
     const pdf = await gridPdf(ROTATIONS);
     const workers = started.pdfWorkers;
@@ -229,6 +713,28 @@ export const pdfCases: Record<string, Case> = {
       check(onThisThread, 'pdf.js did not fall back to this thread');
     }
     note(path === 'worker' ? 'parsed in the pdf.js worker' : 'parsed on this thread');
+  },
+
+  async 'pdf links'(check) {
+    const doc = await PDFDocument.create();
+    const [page, last] = [doc.addPage([200, 300]), doc.addPage([200, 300])];
+    page.setRotation(degrees(90));
+    for (const what of [
+      { A: { S: 'URI', URI: PDFString.of('https://example.com/') } },
+      { Dest: [last.ref, PDFName.of('Fit')] },
+    ]) {
+      const link = { Type: 'Annot', Subtype: 'Link', Rect: [30, 40, 90, 60], ...what };
+      page.node.addAnnot(doc.context.register(doc.context.obj(link)));
+    }
+    const pdf = await open(new Blob([(await doc.save()) as Uint8Array<ArrayBuffer>]));
+    const found = await pdf.links(0);
+    pdf.destroy();
+    const rect = { x: 40, y: 30, width: 20, height: 60 };
+    const want = [
+      { rect, url: 'https://example.com/' },
+      { rect, page: 1 },
+    ];
+    check(JSON.stringify(found) === JSON.stringify(want), JSON.stringify(found));
   },
 
   async 'pdf page to image'(check) {

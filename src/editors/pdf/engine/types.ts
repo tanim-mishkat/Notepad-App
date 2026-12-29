@@ -25,7 +25,11 @@ export interface PdfInfo {
   title?: string;
   hasForm: boolean;
   bytes: number;
+  /** Why every change to this file is refused. `damaged` shows only at the first one. */
+  readOnly?: ReadOnlyReason;
 }
+
+export type ReadOnlyReason = 'protected' | 'too-large';
 
 export interface PageRef {
   source: number;
@@ -43,7 +47,7 @@ export interface ImagesToPdfOptions {
 }
 
 /**
- * A run of text. `x, y` is its top-left corner before rotation; it turns `angle` degrees
+ * A run of text; those of a line come in reading order, right to left included. `x, y` is its top-left corner before rotation; it turns `angle` degrees
  * clockwise about that corner. `width` is along the baseline, `height` the font size.
  */
 export interface TextItem extends Rect {
@@ -51,6 +55,15 @@ export interface TextItem extends Rect {
   angle: number;
   dir: 'ltr' | 'rtl';
   endOfLine: boolean;
+}
+
+export interface PdfLink {
+  /** In the same space as `TextItem`. */
+  rect: Rect;
+  /** An address as the file gives it, not checked for what is safe to open. */
+  url?: string;
+  /** Counted from 0. */
+  page?: number;
 }
 
 export interface PdfDocument {
@@ -66,6 +79,14 @@ export interface PdfDocument {
     signal?: AbortSignal,
   ): Promise<void>;
   text(page: number): Promise<TextItem[]>;
+  /** The links that lead to an address or to another page. Nothing is opened. */
+  links(page: number): Promise<PdfLink[]>;
+  /** The page as a picture, at `dpi` or as near as the device allows. Queued with the jobs. */
+  image(
+    page: number,
+    options: { format: 'jpeg' | 'png'; dpi: number },
+    signal?: AbortSignal,
+  ): Promise<Blob>;
   destroy(): void;
 }
 
@@ -122,14 +143,20 @@ export interface FormWidget {
 export interface FormField {
   name: string;
   kind: 'text' | 'checkbox' | 'radio' | 'choice';
-  value: string | boolean;
-  options?: string[];
+  /** A choice's export value; a list of them where `multiple`. */
+  value: string | boolean | string[];
+  /** `value` is what is stored, `label` what a viewer shows. */
+  options?: { value: string; label: string }[];
   /** Where the first widget is; a field can have several. */
   page: number;
   rect: Rect;
   widgets: FormWidget[];
   readOnly: boolean;
+  /** Not shown by any widget. */
+  hidden?: boolean;
   multiline?: boolean;
+  multiple?: boolean;
+  maxLength?: number;
 }
 
 const MESSAGES = {
@@ -144,6 +171,8 @@ const MESSAGES = {
   'bad-image': 'Could not read this image',
   'no-text': 'This PDF has no text to copy',
   xfa: 'This kind of PDF form is not supported',
+  // The viewer opens it, but rewriting it could lose parts of it.
+  damaged: "This PDF is damaged and can't be edited",
 };
 
 export type PdfErrorCode = keyof typeof MESSAGES;
@@ -152,8 +181,8 @@ export type PdfErrorCode = keyof typeof MESSAGES;
 export class PdfError extends Error {
   readonly code: PdfErrorCode;
 
-  constructor(code: PdfErrorCode) {
-    super(MESSAGES[code]);
+  constructor(code: PdfErrorCode, message = MESSAGES[code]) {
+    super(message);
     this.name = 'PdfError';
     this.code = code;
   }
@@ -175,8 +204,14 @@ const memory = (globalThis.navigator as { deviceMemory?: number } | undefined)?.
 
 /** More than this would end the tab rather than raise an error. */
 export const MAX_VIEW_BYTES = memory * 128 * 2 ** 20;
-/** A rewrite holds the file several times over. */
-export const MAX_WRITE_BYTES = memory * 64 * 2 ** 20;
+/** A rewrite holds the file several times over: a 93 MB one took up to 450 MB. */
+export const MAX_WRITE_BYTES = (memory <= 2 ? 50 : 100) * 2 ** 20;
+
+/** The one test behind `PdfInfo.readOnly` and the refusals of the writes themselves. */
+export function readOnlyReason(bytes: number, encrypted: boolean): ReadOnlyReason | undefined {
+  if (bytes > MAX_WRITE_BYTES) return 'too-large';
+  if (encrypted) return 'protected';
+}
 
 export async function readBytes(blob: Blob, max: number): Promise<Uint8Array<ArrayBuffer>> {
   if (blob.size > max) throw new PdfError('too-large');

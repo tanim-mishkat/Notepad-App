@@ -1,14 +1,10 @@
-import { ArrowRight, LoaderCircle } from 'lucide-react';
-import { useEffect, useRef, useState } from 'react';
-import { navigate } from 'wouter/use-browser-location';
+import { useEffect, useState } from 'react';
 import type { Item } from '../../db';
-import { formatBytes } from '../../app/format';
-import { deliver, itemHref } from '../../files/actions';
-import { errorMessage } from '../../files/errors';
-import Button from '../../ui/Button';
 import ErrorText from '../../ui/ErrorText';
 import Sheet from '../../ui/Sheet';
-import { toast } from '../../ui/toast';
+import SaveRow from '../SaveRow';
+import SizeChange, { Arrow } from '../SizeChange';
+import { useDelivery } from '../useDelivery';
 import {
   outputSize,
   supportedOutputs,
@@ -43,14 +39,6 @@ interface Props {
   onDelivered?: (edits: Edits) => void;
 }
 
-type Task = 'save' | 'export' | 'share';
-
-const FAILED: Record<Task, string> = {
-  save: 'Could not save. Try again.',
-  export: 'Could not export. Try again.',
-  share: 'Could not share. Use Export instead.',
-};
-
 /** What gets past an estimate that failed, where there is something. */
 const WAYS_OUT: Partial<Record<ImageErrorCode, string>> = {
   'too-large': ' Set a limit or resize it.',
@@ -61,14 +49,6 @@ const dimensions = ({ width, height }: { width: number; height: number }) => `${
 
 /** Room for the lines of the result, so the sheet keeps its height while one is made. */
 const ROOM = ['min-h-12', 'min-h-18', 'min-h-24'];
-
-/** Read as "to" between two values. */
-const Arrow = () => (
-  <>
-    <ArrowRight size={16} className="shrink-0 text-text-3" aria-hidden />
-    <span className="sr-only">to</span>
-  </>
-);
 
 /** Where format and size are chosen, with the real result shown before it is kept. */
 export default function OutputSheet({
@@ -86,10 +66,6 @@ export default function OutputSheet({
   );
   // Until a format is picked, it follows what the device turns out to write.
   const [picked, setPicked] = useState(false);
-  const [task, setTask] = useState<Task>();
-  const [problem, setProblem] = useState('');
-  // Whether the sheet is still there to act on once a save has been written.
-  const shown = useRef(false);
 
   useEffect(() => {
     let active = true;
@@ -98,12 +74,6 @@ export default function OutputSheet({
       active = false;
     };
   }, []);
-  useEffect(() => {
-    shown.current = open;
-    return () => {
-      shown.current = false;
-    };
-  }, [open]);
 
   const current = picked ? options : { ...options, format: defaultFormat(info.format, formats) };
   const output = toOutput(current);
@@ -118,61 +88,24 @@ export default function OutputSheet({
   const limited = output?.maxBytes !== undefined;
   const edited = Object.keys(edits).length > 0;
 
+  const name = (edited ? editedName : convertedName)(item.name, current.format);
+  const { task, problem, clearProblem, save, send } = useDelivery<Result>({
+    open,
+    busy,
+    ready,
+    fileOf: (wanted) => ({ blob: wanted.blob, name }),
+    keep: (wanted) => saveBeside(item, wanted.blob, current.format, edited),
+    onDelivered: () => onDelivered?.(edits),
+    onClose,
+  });
+
   function change(next: OutputOptions) {
     setPicked(true);
-    setProblem('');
+    clearProblem();
     setOptions(next);
   }
 
-  function report(kind: Task, error: unknown) {
-    // A failed estimate is already shown in its own words; an aborted one was replaced.
-    if (['ImageError', 'AbortError'].includes((error as Error).name)) return;
-    setProblem(errorMessage(error, FAILED[kind]));
-  }
-
-  async function run(kind: Task, keep: (result: Result, name: string) => unknown) {
-    if (task) return;
-    setTask(kind);
-    setProblem('');
-    try {
-      // The choices are held still meanwhile, so this is the result that was asked for.
-      const wanted = await ready();
-      await keep(wanted, (edited ? editedName : convertedName)(item.name, current.format));
-    } catch (error) {
-      report(kind, error);
-    } finally {
-      setTask(undefined);
-    }
-  }
-
-  const save = () =>
-    run('save', async (wanted) => {
-      const created = await saveBeside(item, wanted.blob, current.format, edited);
-      toast('Saved');
-      onDelivered?.(edits);
-      // Whoever left meanwhile stays where they went.
-      if (!shown.current) return;
-      onClose();
-      // The result takes the place of the screen it was made on; Back still leads out of it.
-      navigate(itemHref(created), { replace: true, state: history.state });
-    });
-  const send = (mode: 'save' | 'share') => () => {
-    // Sharing needs the tap itself, which a wait for the result would use up.
-    if (busy) return;
-    const kind = mode === 'save' ? 'export' : 'share';
-    void run(kind, (wanted, name) => {
-      const sent = deliver(wanted.blob, name, mode).then((done) => {
-        if (!done) return;
-        onDelivered?.(edits);
-        onClose();
-      });
-      // A share sheet that never answers does not hold this one.
-      return mode === 'save' ? sent : void sent.catch((error) => report(kind, error));
-    });
-  };
-
   const unusable = !output || !!failed;
-  const waiting = 'aria-disabled:opacity-40';
 
   return (
     <Sheet open={open} onClose={onClose} label="Save">
@@ -194,25 +127,7 @@ export default function OutputSheet({
               </ErrorText>
             ) : (
               <>
-                <p className="flex items-center gap-2 font-semibold tabular-nums">
-                  <span className="font-normal text-text-2">{formatBytes(blob.size)}</span>
-                  <Arrow />
-                  {result ? (
-                    <span className={`transition-opacity ${busy ? 'opacity-40' : ''}`}>
-                      {formatBytes(result.blob.size)}
-                    </span>
-                  ) : (
-                    !busy && <span className="text-text-3">–</span>
-                  )}
-                  {busy && (
-                    <LoaderCircle
-                      size={16}
-                      className="animate-spin text-text-3"
-                      role="img"
-                      aria-label="Working"
-                    />
-                  )}
-                </p>
+                <SizeChange from={blob.size} to={result?.blob.size} busy={busy} />
                 <p className="flex items-center gap-2 text-sm text-text-2 tabular-nums">
                   {resized && (
                     <>
@@ -234,31 +149,14 @@ export default function OutputSheet({
         </div>
 
         {problem && <ErrorText>{problem}</ErrorText>}
-        <div className="flex gap-2">
-          <Button
-            variant="secondary"
-            disabled={unusable}
-            aria-disabled={busy || undefined}
-            className={waiting}
-            loading={task === 'share'}
-            onClick={send('share')}
-          >
-            Share
-          </Button>
-          <Button
-            variant="secondary"
-            disabled={unusable}
-            aria-disabled={busy || undefined}
-            className={waiting}
-            loading={task === 'export'}
-            onClick={send('save')}
-          >
-            Export
-          </Button>
-          <Button className="flex-1" disabled={unusable} loading={task === 'save'} onClick={save}>
-            Save
-          </Button>
-        </div>
+        <SaveRow
+          unusable={unusable}
+          busy={busy}
+          task={task}
+          onShare={send('share')}
+          onExport={send('save')}
+          onSave={save}
+        />
       </div>
     </Sheet>
   );
