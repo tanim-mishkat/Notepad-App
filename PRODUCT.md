@@ -34,6 +34,9 @@ Everything runs on the device. Files are never uploaded to be processed; the clo
 - Sign-in is optional and only enables sync (Google or email code). No account wall.
 - PDF editing means annotation, page operations and form filling, not rewriting existing text.
 - Imported DOCX / XLSX are never overwritten; edits save as a copy.
+- Word files are shown faithfully but not edited in place: Edit makes a note from the document, and a new "doc" is a note that exports as Word. The app has one text editor.
+- Spreadsheets keep values, formulas and number formats. What a saved copy cannot keep (styles, charts, formulas that use other files, names or tables) is said in one line before saving; a value the app could not recalculate is marked, never shown as if correct.
+- Encrypted PDFs can be viewed with their password but are never rewritten; damaged files are view only.
 - Free hosting and free database tiers only.
 - Fast and light: heavy tools load on demand.
 - App name "Notepad" and app ID `com.tanimmishkat.notepad` are placeholders (undecided).

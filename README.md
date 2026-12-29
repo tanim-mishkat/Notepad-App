@@ -5,14 +5,18 @@ One React and TypeScript codebase runs as a PWA on the web and as Android and iO
 
 ## Status
 
-| Area                          | Status      | Notes                                                                                 |
-| ----------------------------- | ----------- | ------------------------------------------------------------------------------------- |
-| Notes                         | Works       | Rich Markdown editor. Imports md, txt, html, docx. Exports md, txt, html, pdf, docx.  |
-| Files, folders, trash, search | Works       | Files and folders, trash, and search screens.                                         |
-| Images                        | Works       | Crop, rotate, flip, resize. Converts between JPEG, PNG, WebP and AVIF. Batch convert. |
-| Cloud sync (optional)         | Built       | Runs only when the Supabase keys are set. See [Cloud sync](#cloud-sync-optional).     |
-| PDF tools                     | In progress | PDF files open only. No PDF editor yet.                                               |
-| Word and spreadsheet tools    | In progress | Doc and sheet files open only. No spreadsheet converter yet.                          |
+| Area                          | Status      | Notes                                                                                                                                                           |
+| ----------------------------- | ----------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Notes                         | Works       | Rich Markdown editor. Imports md, txt, html, docx. Exports md, txt, html, pdf, docx.                                                                            |
+| Files, folders, trash, search | Works       | Files and folders, trash, and search screens.                                                                                                                   |
+| Images                        | Works       | Crop, rotate, flip, resize. Converts between JPEG, PNG, WebP and AVIF. Batch convert.                                                                           |
+| Cloud sync (optional)         | Built       | Runs only when the Supabase keys are set. See [Cloud sync](#cloud-sync-optional).                                                                               |
+| PDF viewer and tools          | Works       | View, zoom, find, links. Reorder, rotate, delete, split, add and combine pages. Compress, resize pages, PDF to images, images to PDF, PDF to text and Markdown. |
+| PDF mark up and form filling  | In progress | On a branch. Not in `main` yet.                                                                                                                                 |
+| Word viewer                   | In progress | Built on branch `phase6-doc`, not yet reviewed. In `main`, Word files import as notes.                                                                          |
+| Spreadsheet tools             | In progress | Engine and converters on branch `phase6`, under review. No grid screen yet.                                                                                     |
+
+The full state of the build, the decisions behind it and the next steps are in [`PROJECT_CONTEXT.md`](PROJECT_CONTEXT.md).
 
 ## Requirements
 
@@ -67,7 +71,7 @@ Without both, sync stays off. Setup steps are in [`supabase/README.md`](supabase
 - `src/app`: screens, app shell, theme and sync controls.
 - `src/convert`: format converters. Each one is listed in `registry.ts` and loaded on demand.
 - `src/db`: Dexie (IndexedDB) database. All reads and writes go through here.
-- `src/editors`: tool modules, loaded on demand. Today: `note` and `image`.
+- `src/editors`: tool modules, loaded on demand. Today: `note`, `image` and `pdf`.
 - `src/files`: file and folder lists, item actions, trash and the move picker.
 - `src/platform`: platform differences, such as picking, saving and opening files.
 - `src/sync`: optional Supabase sync.
