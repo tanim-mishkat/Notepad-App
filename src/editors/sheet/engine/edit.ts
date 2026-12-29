@@ -1,4 +1,4 @@
-import { apply, carry, recalc, type Change } from './calc';
+import { apply, carry, rework, type Change, type Place } from './calc';
 import { eachCell, getCell, newSheet, putCell } from './cells';
 import { dateParts, inputOf, isDateFormat, parseInput, serialOf } from './format';
 import { compare } from './functions';
@@ -264,7 +264,20 @@ export function sortRange(
   return apply(book, sheet, changes);
 }
 
-/** The merges, frozen panes and widths of a sheet whose rows or columns moved. */
+/** Indexes that rows or columns are kept under, after some of them moved. */
+function spliceKeys<T>(of: Record<number, T>, splice: Splice): Record<number, T> {
+  const next: Record<number, T> = {};
+  for (const [key, value] of Object.entries(of) as [string, T][]) {
+    const span = spliceSpan(Number(key), Number(key), splice);
+    if (span) next[span[0]] = value;
+  }
+  return next;
+}
+
+const spliceList = (list: number[], splice: Splice) =>
+  list.flatMap((i) => spliceSpan(i, i, splice)?.[0] ?? []);
+
+/** The merges, frozen panes, sizes and hidden lines of a sheet whose rows or columns moved. */
 function spliceLayout(sheet: Sheet, splice: Splice) {
   const { axis, at, count } = splice;
   if (sheet.merges) {
@@ -279,23 +292,47 @@ function spliceLayout(sheet: Sheet, splice: Splice) {
       return next.r0 === next.r1 && next.c0 === next.c1 ? [] : [next];
     });
   }
+  const moved = (size: number) =>
+    at < size ? (count > 0 ? size + count : size - Math.min(-count, size - at)) : size;
   const frozen = axis === 'row' ? 'frozenRows' : 'frozenCols';
-  const size = sheet[frozen];
-  if (size && at < size)
-    sheet[frozen] = count > 0 ? size + count : size - Math.min(-count, size - at);
-  if (axis === 'col' && sheet.colWidths) {
-    const widths: Record<number, number> = {};
-    for (const [key, width] of Object.entries(sheet.colWidths)) {
-      const span = spliceSpan(Number(key), Number(key), splice);
-      if (span) widths[span[0]] = width;
-    }
-    sheet.colWidths = widths;
+  if (sheet[frozen]) sheet[frozen] = moved(sheet[frozen]);
+  if (sheet.padded) {
+    const side = axis === 'row' ? 'rows' : 'cols';
+    sheet.padded = { ...sheet.padded, [side]: moved(sheet.padded[side]) };
+  }
+  if (axis === 'row') {
+    if (sheet.rowHeights) sheet.rowHeights = spliceKeys(sheet.rowHeights, splice);
+    if (sheet.hiddenRows) sheet.hiddenRows = spliceList(sheet.hiddenRows, splice);
+  } else {
+    if (sheet.colWidths) sheet.colWidths = spliceKeys(sheet.colWidths, splice);
+    if (sheet.hiddenCols) sheet.hiddenCols = spliceList(sheet.hiddenCols, splice);
   }
 }
 
-/** The sheets with each formula rewritten; those without a change are shared. */
-function mapFormulas(sheets: Sheet[], change: (formula: string, host: string) => string): Sheet[] {
-  return sheets.map((sheet) => {
+/** Picks out the cells a formula reads, by sheet name in lower case. */
+type Reads = (sheet: string, range: Range) => boolean;
+
+function reads(formula: string, host: string, test: Reads): boolean {
+  try {
+    const { refs } = compile(formula);
+    return refs.some(({ sheet = host, range }) => test(sheet.toLowerCase(), range));
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The sheets with each formula rewritten; those without a change are shared. `stale` collects
+ * the cells whose result may no longer hold: those that lost a reference, and those that read
+ * what `affected` picks.
+ */
+function mapFormulas(
+  sheets: Sheet[],
+  change: (formula: string, host: string) => string,
+  affected: Reads,
+): { sheets: Sheet[]; stale: Set<Cell> } {
+  const stale = new Set<Cell>();
+  const mapped = sheets.map((sheet) => {
     let cells: Sheet['cells'] | undefined;
     for (const [key, block] of sheet.cells) {
       let copy: typeof block | undefined;
@@ -303,14 +340,35 @@ function mapFormulas(sheets: Sheet[], change: (formula: string, host: string) =>
         if (cell.formula === undefined) continue;
         const formula = change(cell.formula, sheet.name);
         const array = cell.array && change(cell.array, sheet.name);
-        if (formula === cell.formula && array === cell.array) continue;
-        copy ??= new Map(block);
-        copy.set(slot, { ...cell, formula, ...(array && { array }) });
+        let next = cell;
+        if (formula !== cell.formula || array !== cell.array) {
+          next = { ...cell, formula, ...(array && { array }) };
+          copy ??= new Map(block);
+          copy.set(slot, next);
+        }
+        const lost = formula !== cell.formula && formula.includes('#REF!');
+        if (!cell.unsupported && (lost || reads(cell.formula, sheet.name, affected))) {
+          stale.add(next);
+        }
       }
       if (copy) (cells ??= new Map(sheet.cells)).set(key, copy);
     }
     return cells ? { ...sheet, cells } : sheet;
   });
+  return { sheets: mapped, stale };
+}
+
+/** Recalculates the stale cells, wherever they now are, and what depends on them. */
+function reworked(book: Workbook, stale: Set<Cell>): Workbook {
+  const places: Place[] = [];
+  if (stale.size) {
+    book.sheets.forEach((sheet, s) => {
+      eachCell(sheet, (cell, row, col) => {
+        if (stale.has(cell)) places.push([s, row, col]);
+      });
+    });
+  }
+  return rework(book, places);
 }
 
 function splice(book: Workbook, index: number, axis: 'row' | 'col', at: number, count: number) {
@@ -318,11 +376,24 @@ function splice(book: Workbook, index: number, axis: 'row' | 'col', at: number, 
   const max = axis === 'row' ? MAX_ROWS : MAX_COLS;
   if (!(Number.isInteger(at) && Number.isInteger(count) && at >= 0 && at < max && count)) invalid();
   const change: Splice = { axis, at, count: Math.max(count, at - max) };
-  const sheets = mapFormulas(book.sheets, (formula, host) => {
-    // A formula on another sheet can only reach this one by name.
-    if (host !== source.name && !formula.includes('!')) return formula;
-    return spliceRefs(formula, host, source.name, change);
-  });
+  const target = source.name.toLowerCase();
+  // A range that moves as a whole gives what it gave; one that grows or shrinks may not.
+  const resized: Reads = (sheet, range) => {
+    if (sheet !== target) return false;
+    const [low, high] = axis === 'row' ? [range.r0, range.r1] : [range.c0, range.c1];
+    if (low === 0 && high === max - 1) return true;
+    if (change.count < 0) return low < at - change.count && high >= at;
+    return (low < at && high >= at) || high + change.count >= max;
+  };
+  const { sheets, stale } = mapFormulas(
+    book.sheets,
+    (formula, host) => {
+      // A formula on another sheet can only reach this one by name.
+      if (host !== source.name && !formula.includes('!')) return formula;
+      return spliceRefs(formula, host, source.name, change);
+    },
+    resized,
+  );
 
   const old = sheets[index]!;
   const sheet: Sheet = { ...old, rows: 0, cols: 0, cells: new Map() };
@@ -338,7 +409,7 @@ function splice(book: Workbook, index: number, axis: 'row' | 'col', at: number, 
   });
   spliceLayout(sheet, change);
   sheets[index] = sheet;
-  return recalc({ ...book, sheets });
+  return reworked({ ...book, sheets }, stale);
 }
 
 export const insertRows = (book: Workbook, sheet: number, at: number, count = 1) =>
@@ -365,6 +436,12 @@ export function sheetNameProblem(book: Workbook, name: string, index?: number): 
   }
 }
 
+/** Formulas that name a sheet before there is one find it once there is. */
+const names =
+  (name: string): Reads =>
+  (sheet) =>
+    sheet === name.toLowerCase();
+
 export function addSheet(book: Workbook, name?: string): Workbook {
   if (name === undefined) {
     let n = book.sheets.length + 1;
@@ -373,7 +450,8 @@ export function addSheet(book: Workbook, name?: string): Workbook {
   }
   const problem = sheetNameProblem(book, name);
   if (problem) invalid(problem);
-  return recalc({ ...book, sheets: [...book.sheets, newSheet(name)] });
+  const { sheets, stale } = mapFormulas(book.sheets, (formula) => formula, names(name));
+  return reworked({ ...book, sheets: [...sheets, newSheet(name)] }, stale);
 }
 
 export function renameSheet(book: Workbook, sheet: number, name: string): Workbook {
@@ -381,11 +459,14 @@ export function renameSheet(book: Workbook, sheet: number, name: string): Workbo
   if (name === old) return book;
   const problem = sheetNameProblem(book, name, sheet);
   if (problem) invalid(problem);
-  const sheets = mapFormulas(book.sheets, (formula) =>
-    formula.includes('!') ? renameRefs(formula, old, name) : formula,
+  const { sheets, stale } = mapFormulas(
+    book.sheets,
+    (formula) => (formula.includes('!') ? renameRefs(formula, old, name) : formula),
+    // A change of case alone resolves nothing new.
+    name.toLowerCase() === old.toLowerCase() ? () => false : names(name),
   );
   sheets[sheet] = { ...sheets[sheet]!, name };
-  return recalc({ ...book, sheets });
+  return reworked({ ...book, sheets }, stale);
 }
 
 export function deleteSheet(book: Workbook, sheet: number): Workbook {
@@ -393,10 +474,12 @@ export function deleteSheet(book: Workbook, sheet: number): Workbook {
   if (book.sheets.length === 1) invalid('A spreadsheet needs at least one sheet');
   const rest = book.sheets.filter((_, i) => i !== sheet);
   if (rest.every((other) => other.hidden)) rest[0] = { ...rest[0]!, hidden: false };
-  const sheets = mapFormulas(rest, (formula) =>
-    formula.includes('!') ? renameRefs(formula, name, undefined) : formula,
+  const { sheets, stale } = mapFormulas(
+    rest,
+    (formula) => (formula.includes('!') ? renameRefs(formula, name, undefined) : formula),
+    names(name),
   );
-  return recalc({ ...book, sheets });
+  return reworked({ ...book, sheets }, stale);
 }
 
 export function moveSheet(book: Workbook, from: number, to: number): Workbook {

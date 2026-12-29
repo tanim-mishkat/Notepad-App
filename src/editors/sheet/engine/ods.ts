@@ -1,11 +1,12 @@
-import { eachCell, newSheet, putCell } from './cells';
+import { eachCell, newSheet, putCell, validMerges } from './cells';
 import { dateParts, display, isDateFormat, serialOf } from './format';
 import { dataStyle, writeDataStyle } from './odsFormat';
+import { validFormat } from './numfmt';
 import { fromOpenFormula, toOpenFormula } from './odsFormula';
-import { writable } from './parse';
-import { cellName, colIndex, fromFile } from './refs';
+import { cellName, colIndex } from './refs';
 import { MAX_COLS, MAX_ROWS, SheetError } from './types';
 import type { Cell, Sheet, Workbook } from './types';
+import { fromFile, savedAs } from './xlsxFormula';
 import { escapeXml, scanXml, type Tag } from './xml';
 import { zip, type Entries } from './zip';
 
@@ -121,7 +122,7 @@ function cellOf(
   else if (type === 'string') cell.value = attributes['office:string-value'] ?? shown;
   if (cell.value === null && !cell.error && cell.formula === undefined) return;
   const code = format && format !== 'General' ? format : fallback;
-  if (code) cell.format = code;
+  if (code && validFormat(code)) cell.format = code;
   return cell;
 }
 
@@ -194,10 +195,22 @@ export function readOds(entries: Entries, maxCells: number): Workbook {
 
   const count = (value: string | undefined) => Math.max(Math.floor(Number(value)) || 1, 1);
 
+  /** The `table:table-column` that covers `at`: they are in order. */
+  const columnAt = (at: number) => {
+    let low = 0;
+    for (let high = columns.length; low < high;) {
+      const mid = (low + high) >> 1;
+      if (columns[mid]!.from <= at) low = mid + 1;
+      else high = mid;
+    }
+    const column = columns[low - 1];
+    return column && at < column.from + column.count ? column : undefined;
+  };
+
   const endCell = () => {
     if (!open || !sheet) return;
     const repeat = count(open['table:number-columns-repeated']);
-    const column = columns.find((c) => col >= c.from && col < c.from + c.count);
+    const column = columnAt(col);
     const format = formatOf(styles, open['table:style-name'] ?? column?.style);
     const text = paragraphs.length ? paragraphs.join('\n') : undefined;
     const cell = cellOf(open, text, format, !!book.date1904);
@@ -239,6 +252,12 @@ export function readOds(entries: Entries, maxCells: number): Workbook {
 
   const endTable = () => {
     if (!sheet) return;
+    // A copy of another file's cells, which LibreOffice keeps for its links: not a sheet.
+    if (/^'.*'#/.test(sheet.name)) {
+      sheet = undefined;
+      return;
+    }
+    if (sheet.merges) sheet.merges = validMerges(sheet.merges);
     for (const merge of sheet.merges ?? []) {
       sheet.rows = Math.max(sheet.rows, merge.r1 + 1);
       sheet.cols = Math.max(sheet.cols, merge.c1 + 1);
@@ -272,6 +291,7 @@ export function readOds(entries: Entries, maxCells: number): Workbook {
       else if (name === 'table:table-column') {
         if (closing) return;
         const last = columns.at(-1);
+        if (last && last.from + last.count >= MAX_COLS) return;
         columns.push({
           from: last ? last.from + last.count : 0,
           count: count(attributes['table:number-columns-repeated']),
@@ -346,6 +366,10 @@ const paragraphs = (text: string) =>
     })
     .join('');
 
+/** A raw tab or line break in an attribute is read back as a space. */
+const attributeXml = (text: string) =>
+  escapeXml(text).replaceAll('\t', '&#9;').replaceAll('\n', '&#10;');
+
 function valueXml(cell: Cell, book: Workbook): [attributes: string, content: string] {
   const { value, format, error } = cell;
   const shown = () => paragraphs(display(cell, book));
@@ -370,7 +394,11 @@ function valueXml(cell: Cell, book: Workbook): [attributes: string, content: str
   if (typeof value === 'boolean') {
     return [` office:value-type="boolean" office:boolean-value="${value}"`, shown()];
   }
-  if (typeof value === 'string') return [' office:value-type="string"', paragraphs(value)];
+  if (typeof value === 'string') {
+    // Excel loses the tabs of a paragraph, though not those of the value.
+    const exact = value.includes('\t') ? ` office:string-value="${attributeXml(value)}"` : '';
+    return [` office:value-type="string"${exact}`, paragraphs(value)];
+  }
   return ['', ''];
 }
 
@@ -474,17 +502,20 @@ export async function writeOds(book: Workbook, maxCells: number): Promise<Uint8A
         let attributes = span ?? '';
         let content = '';
         if (cell) {
-          // A formula that is not well formed is saved as its text.
-          const written = writable(cell)
-            ? cell
-            : { value: `=${cell.formula}`, format: cell.format };
+          const saved = cell.formula === undefined ? 'value' : savedAs(cell);
+          const written: Cell =
+            saved === 'formula'
+              ? cell
+              : saved === 'text'
+                ? { value: `=${cell.formula}`, format: cell.format }
+                : { value: cell.value, format: cell.format, error: cell.error };
           if (cell.format) attributes += ` table:style-name="${cellStyle(cell.format)}"`;
           if (written.formula !== undefined) {
             const formula = toOpenFormula(written.formula);
-            attributes += ` table:formula="${escapeXml(formula)}"`;
+            attributes += ` table:formula="${attributeXml(formula)}"`;
           }
-          if (cell.array) {
-            const [height, width] = arraySize(cell.array);
+          if (written.array) {
+            const [height, width] = arraySize(written.array);
             attributes +=
               ` table:number-matrix-rows-spanned="${height}"` +
               ` table:number-matrix-columns-spanned="${width}"`;

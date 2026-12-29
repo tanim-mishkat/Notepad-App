@@ -68,20 +68,41 @@ export function toOpenFormula(formula: string): string {
 }
 
 const REFERENCE = /^\$?('(?:[^']|'')*'|[^.':]*)\.(.*)$/;
+/** `'file:///C:/other.ods'#$Sheet1.A1` */
+const EXTERNAL = /^'((?:[^']|'')*)'#\$?('(?:[^']|'')*'|[^.':]*)\.(.*)$/;
+
+const unquoted = (name: string) =>
+  name.startsWith("'") ? name.slice(1, -1).replaceAll("''", "'") : name;
+
+const quoted = (name: string) => `'${name.replaceAll("'", "''")}'`;
 
 /** `$'My sheet'.A1:.B2` as `'My sheet'!A1:B2`. */
 function a1Ref(inside: string): string {
   if (inside.includes('#REF!')) return '#REF!';
-  const corners = inside.match(/(?:'(?:[^']|'')*'|[^:'])+/g) ?? [];
-  let sheet = '';
+  const corners =
+    inside.match(/(?:'(?:[^']|'')*'(?:#\$?(?:'(?:[^']|'')*'|[^.':]*))?|[^:'])+/g) ?? [];
+  let book = '';
+  const sheets: string[] = [];
   const cells = corners.map((corner, i) => {
-    const [, name = '', cell = corner] = REFERENCE.exec(corner) ?? [];
-    if (i === 0 && name) {
-      const plain = name.startsWith("'") ? name.slice(1, -1).replaceAll("''", "'") : name;
-      sheet = `${quoteSheet(plain)}!`;
-    }
+    const external = EXTERNAL.exec(corner);
+    if (external) book = external[1]!.replace(/^.*[\\/]/, '');
+    const [name = '', cell = corner] =
+      (external ?? REFERENCE.exec(corner))?.slice(external ? 2 : 1) ?? [];
+    if (name) sheets[i] = unquoted(name);
     return cell;
   });
+  const [first, last] = sheets;
+  // Both corners can name a sheet: two different ones make a 3D reference.
+  const far = last !== undefined && last.toLowerCase() !== first?.toLowerCase() ? last : undefined;
+  let sheet = '';
+  if (book) sheet = `${quoted(`[${book}]${first ?? ''}`)}!`;
+  else if (first !== undefined && far === undefined) sheet = `${quoteSheet(first)}!`;
+  else if (far !== undefined) {
+    // From the formula's own sheet to another cannot be said: kept as a reference we do not read.
+    if (first === undefined) return `[${inside}]`;
+    const plain = quoteSheet(first) === first && quoteSheet(far) === far;
+    sheet = plain ? `${first}:${far}!` : `${quoted(`${first}:${far}`)}!`;
+  }
   return sheet + cells.join(':');
 }
 
@@ -90,6 +111,8 @@ const OPEN =
 
 export function fromOpenFormula(source: string): string {
   if (source.startsWith('msoxl:=')) return source.slice(7);
+  // Far past what a formula may hold, and unclosed brackets would take quadratic time.
+  if (source.length > 32_768) return source;
   const formula = source.replace(/^(?:of:|oooc:)?=/, '');
   let braces = 0;
   let out = '';

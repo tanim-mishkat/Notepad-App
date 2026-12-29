@@ -1,5 +1,5 @@
 import { eachCell, newSheet, putCell } from './cells';
-import { display, generalNumber } from './format';
+import { display, formatNumber, parseDate, plainNumber } from './format';
 import { MAX_COLS, MAX_ROWS, SheetError, type Cell, type Sheet, type Workbook } from './types';
 
 // Delimited text. Nothing read from it may lose information: a field becomes a number only
@@ -84,13 +84,26 @@ const PLAIN_NUMBER = /^-?(0|[1-9]\d*)(\.\d+)?$/;
 
 /** A number only if the sheet will write it back exactly as it was; otherwise the text. */
 function cellOf(text: string): Cell {
-  if (PLAIN_NUMBER.test(text) && text.replace(/[-.]/g, '').replace(/^0+/, '').length <= 15) {
+  if (PLAIN_NUMBER.test(text)) {
     const value = Number(text);
-    if (generalNumber(value) === text) return { value };
-    // `1.50` and `0.0000001` keep their way of being written as a number format.
+    const significant = text.replace(/[-.]/g, '').replace(/^0+/, '');
+    // Long whole numbers are account and card numbers more often than quantities.
+    const exact = text.includes('.') || significant.replace(/0+$/, '').length <= 15;
+    if (exact && plainNumber(value) === text) return { value };
+    // `1.50` keeps its zeros as a number format.
     const decimals = text.split('.')[1]?.length;
-    if (decimals && decimals <= 20 && value.toFixed(decimals) === text) {
+    if (
+      decimals &&
+      decimals <= 30 &&
+      significant.length <= 15 &&
+      value.toFixed(decimals) === text
+    ) {
       return { value, format: `0.${'0'.repeat(decimals)}` };
+    }
+  } else if (/^\d{4}-/.test(text)) {
+    const date = parseDate(text);
+    if (date && formatNumber(date.format!, date.value) === text) {
+      return { value: date.value, format: date.format };
     }
   }
   return { value: text };
@@ -99,29 +112,41 @@ function cellOf(text: string): Cell {
 // A spreadsheet opening a CSV runs a field that starts like a formula, so such a text gets
 // an apostrophe, which `unescapeField` takes off again. Signed numbers cannot run.
 const RISKY = /^'*[=+\-@\t\r\uFF1D\uFF0B\uFF0D\uFF20]/;
-const SIGNED = /^'*[+-][\p{Sc}\s]*\d[\d.,\s]*([Ee][+-]?\d+)?[\s\p{Sc}%]*$/u;
+/** Matched without the spaces, which would otherwise make it backtrack. */
+const SIGNED = /^'*[+-]\p{Sc}*\d[\d.,]*([Ee][+-]?\d+)?[\p{Sc}%]*$/u;
 
-const risky = (text: string) => RISKY.test(text) && !SIGNED.test(text);
+const risky = (text: string) => RISKY.test(text) && !SIGNED.test(text.replace(/\s+/g, ''));
 
 export const escapeField = (text: string) => (risky(text) ? `'${text}` : text);
 
 export const unescapeField = (text: string) =>
   text.startsWith("'") && risky(text.slice(1)) ? text.slice(1) : text;
 
+/** A first line such as `sep=;` names the delimiter and is not data. */
+const DIRECTIVE = /^sep=([^\r\n"])(\r\n|\r|\n|$)/i;
+
 export function readDelimited(text: string, tabbed: boolean, maxCells: number): Sheet {
   const sheet = newSheet('Sheet1');
   let cells = 0;
-  const delimiter = tabbed ? '\t' : sniffDelimiter(text);
-  const rows = parseDelimited(text, delimiter, MAX_ROWS + 1);
+  let width = 0;
+  const directive = DIRECTIVE.exec(text.slice(0, 16));
+  const body = directive ? text.slice(directive[0].length) : text;
+  const delimiter = directive?.[1] ?? (tabbed ? '\t' : sniffDelimiter(body));
+  const rows = parseDelimited(body, delimiter, MAX_ROWS + 1);
   if (rows.length > MAX_ROWS) throw new SheetError('too-large');
   rows.forEach((fields, row) => {
     if (fields.length > MAX_COLS) throw new SheetError('too-large');
+    width = Math.max(width, fields.length);
     fields.forEach((field, col) => {
       if (field === '') return;
       if (++cells > maxCells) throw new SheetError('too-large');
       putCell(sheet, row, col, cellOf(unescapeField(field)));
     });
   });
+  // Blank lines and columns at the end are part of the file.
+  if (rows.length > sheet.rows || width > sheet.cols) {
+    sheet.padded = { rows: rows.length, cols: width };
+  }
   return sheet;
 }
 
@@ -133,27 +158,33 @@ const MAX_PADDED = 2_000_000;
  * Excel garbles everything but ASCII, and CRLF line ends.
  */
 export function writeDelimited(book: Workbook, sheet: number, delimiter: ',' | '\t'): string {
+  const source = book.sheets[sheet]!;
+  const { padded } = source;
   const rows: string[][] = [];
-  let width = 0;
-  eachCell(book.sheets[sheet]!, (cell, row, col) => {
-    const shown = display(cell, book);
+  let width = padded?.cols ?? 0;
+  eachCell(source, (cell, row, col) => {
+    const { value, format, error } = cell;
+    // Every digit of a number that no format rounds, so that it reads back the same.
+    const exact = !error && typeof value === 'number' && (!format || /^general$/i.test(format));
+    const shown = exact ? plainNumber(value) : display(cell, book);
     if (shown === '') return;
-    // Only a text can be dangerous, or a number whose format puts `=` in front.
-    const text =
-      typeof cell.value === 'string' || /^[=@\t\r]/.test(shown) ? escapeField(shown) : shown;
+    // A format can make a number look like a formula too.
+    const text = escapeField(shown);
     // TSV needs quotes only where a field would otherwise be cut up or mistaken for quoted.
     const quote =
-      delimiter === '\t'
+      (row === 0 && col === 0 && /^sep=./i.test(text)) ||
+      (delimiter === '\t'
         ? /^"|[\t\r\n]/.test(text)
-        : /["\r\n\t,;|]/.test(text) || text !== text.trim();
+        : /["\r\n\t,;|]/.test(text) || text !== text.trim());
     (rows[row] ??= [])[col] = quote ? `"${text.replaceAll('"', '""')}"` : text;
     if (col >= width) width = col + 1;
   });
-  const padded = rows.length * width <= MAX_PADDED;
+  const height = Math.max(rows.length, padded?.rows ?? 0);
+  const even = height * width <= MAX_PADDED;
   let out = '\ufeff';
-  for (let row = 0; row < rows.length; row++) {
+  for (let row = 0; row < height; row++) {
     const fields = rows[row] ?? [];
-    if (padded) fields.length = width;
+    if (even) fields.length = width;
     // `join` writes a hole as an empty field.
     out += `${fields.join(delimiter)}\r\n`;
   }

@@ -9,6 +9,10 @@ export const CODE_ATTRIBUTE = 'np:format-code';
 /** Sections of a code, split at the `;` outside quotes and brackets. */
 const sections = (code: string) => code.match(/(?:"[^"]*"|\[[^\]]*\]|\\.|[^;"[\\])+/g) ?? [''];
 
+/** What the sections before the last are for, when the code does not say: by their number. */
+const USUAL = [['>=0'], ['>0', '<0'], ['>0', '<0', '=0']];
+const CONDITION = /\[(<=|>=|<>|<|>|=)(-?[\d.]+)\]/;
+
 const PART =
   /"([^"]*)"|\\(.)|_(.)|\*.|\[\$([^\]-]*)(?:-[^\]]*)?\]|\[(h+|m+|s+)\]|\[(Red)\]|\[[^\]]*\]|(AM\/PM|A\/P)|(y+|m+|d+|h+|s+)(\.0+)?|((?:[#0?][#0?,]*)(?:\.[#0?]*)?|\.[#0?]+)([Ee][+-]0+)?|(@)|(General)|(.)/gi;
 
@@ -105,14 +109,24 @@ function styleOf(section: string, name: string, attributes: string, map: string)
 
 /** The data styles for a format code; the one to refer to is called `name`. */
 export function writeDataStyle(code: string, name: string): string {
-  const [positive = '', negative] = sections(code);
+  const parts = sections(code);
   const own = ` ${CODE_ATTRIBUTE}="${escapeXml(code)}"`;
-  if (negative === undefined) return styleOf(positive, name, own, '');
-  const map = tag(
-    'style:map',
-    ` style:condition="value()&gt;=0" style:apply-style-name="${name}P"`,
-  );
-  return styleOf(positive, `${name}P`, '', '') + styleOf(negative, name, own, map);
+  const last = parts.pop()!;
+  // One style per section; the last one says when each of the others applies instead.
+  let before = '';
+  let maps = '';
+  parts.forEach((section, i) => {
+    const [, op, operand] = CONDITION.exec(section) ?? [];
+    const condition = op
+      ? `${op === '<>' ? '!=' : op}${operand}`
+      : USUAL[Math.min(parts.length, USUAL.length) - 1]![i];
+    before += styleOf(section, `${name}P${i}`, '', '');
+    maps += tag(
+      'style:map',
+      ` style:condition="value()${escapeXml(condition ?? '>=0')}" style:apply-style-name="${name}P${i}"`,
+    );
+  });
+  return before + styleOf(last, name, own, maps);
 }
 
 const literal = (text: string) =>
@@ -125,7 +139,7 @@ export function dataStyle(start: Tag) {
   const elapsed = attributes['number:truncate-on-overflow'] === 'false';
   let code = '';
   let color = '';
-  let positive: string | undefined;
+  const maps: { condition: string; style: string }[] = [];
   return {
     name: attributes['style:name']!,
     /** A literal or currency symbol's characters. */
@@ -190,17 +204,27 @@ export function dataStyle(start: Tag) {
         case 'style:text-properties':
           if (a['fo:color']?.toLowerCase() === '#ff0000') color = '[Red]';
           break;
-        case 'style:map':
-          if (a['style:condition'] === 'value()>=0') positive = a['style:apply-style-name'];
+        case 'style:map': {
+          const condition = /^value\(\)\s*(<=|>=|!=|<|>|=)\s*(-?[\d.]+)$/.exec(
+            a['style:condition'] ?? '',
+          );
+          if (condition && maps.length < 3) {
+            const op = condition[1] === '!=' ? '<>' : condition[1]!;
+            maps.push({ condition: op + condition[2], style: a['style:apply-style-name']! });
+          }
           break;
+        }
       }
     },
     /** The code, given the codes of the styles read before. */
     code(codes: Map<string, string>): string {
       const own = attributes[CODE_ATTRIBUTE];
       if (own !== undefined) return own;
-      const first = positive === undefined ? undefined : codes.get(positive);
-      return first === undefined ? color + code : `${first};${color}${code}`;
+      const earlier = maps.map(({ style }) => codes.get(style));
+      if (earlier.includes(undefined)) return color + code;
+      const usual = maps.every((map, i) => map.condition === USUAL[maps.length - 1]![i]);
+      const parts = earlier.map((part, i) => (usual ? '' : `[${maps[i]!.condition}]`) + part);
+      return [...parts, color + code].join(';');
     },
   };
 }

@@ -1,6 +1,6 @@
 import { FUNCTIONS } from './functions';
 import { badSyntax, FormulaError, tokenize, type Ref, type Token } from './refs';
-import { MAX_COLS, MAX_ROWS, type Cell, type Range } from './types';
+import { MAX_COLS, MAX_ROWS, type Range } from './types';
 
 export interface RefNode {
   type: 'ref';
@@ -16,7 +16,8 @@ export type Node =
   /** A left out argument, as in `IF(A1,,2)`. */
   | { type: 'empty' }
   | { type: 'unary'; op: '-' | '+' | '%'; arg: Node }
-  | { type: 'binary'; op: string; left: Node; right: Node }
+  /** `last` marks a `+` or `-` that is the formula's final step, which snaps to zero. */
+  | { type: 'binary'; op: string; left: Node; right: Node; last?: true }
   | { type: 'call'; name: string; args: Node[] };
 
 export interface Compiled {
@@ -43,6 +44,46 @@ function single(node: Node): Node {
   return node;
 }
 
+/** A spreadsheet keeps 15 digits of a number that is typed: the rest become zeros. */
+function typedNumber(text: string): number {
+  const [mantissa = '', exponent] = text.split(/e/i);
+  let kept = 0;
+  const digits = mantissa.replace(/\d/g, (digit) => {
+    if (kept || digit !== '0') kept++;
+    return kept > 15 ? '0' : digit;
+  });
+  return Number(exponent === undefined ? digits : `${digits}e${exponent}`);
+}
+
+/** The cells of a reference, or of the one that `INDEX` picks from. */
+const sourceOf = (node: Node): RefNode | undefined =>
+  node.type === 'ref'
+    ? node
+    : node.type === 'call' && node.name === 'INDEX' && node.args[0]?.type === 'ref'
+      ? node.args[0]
+      : undefined;
+
+/**
+ * `SUMIF(A1:A9,x,B1)` adds up B1:B9: the cells it reads take their size from the tested ones.
+ */
+function summedRef(args: Node[]): RefNode | undefined {
+  const [tested, , summed] = args;
+  if (!tested || !summed) return;
+  const shape = sourceOf(tested)?.range;
+  const from = sourceOf(summed);
+  if (!shape || !from) return;
+  const { r0, c0, r1, c1 } = from.range;
+  return {
+    ...from,
+    range: {
+      r0,
+      c0,
+      r1: Math.min(Math.max(r1, r0 + shape.r1 - shape.r0), MAX_ROWS - 1),
+      c1: Math.min(Math.max(c1, c0 + shape.c1 - shape.c0), MAX_COLS - 1),
+    },
+  };
+}
+
 function toRef(ref: Ref): RefNode {
   if (ref.external || ref.sheet2 !== undefined) throw unsupported();
   const { a, b = a } = ref;
@@ -63,6 +104,7 @@ function parse(tokens: Token[]): Compiled {
   let depth = 0;
   let volatile = false;
   const refs: RefNode[] = [];
+  const grouped = new Set<Node>();
   const peek = () => tokens[at];
   const isOp = (text: string) => peek()?.type === 'op' && peek()!.text === text;
   const eat = (text: string) => isOp(text) && !!++at;
@@ -105,7 +147,7 @@ function parse(tokens: Token[]): Compiled {
     if (!token) throw badSyntax();
     switch (token.type) {
       case 'number': {
-        const value = Number(token.text);
+        const value = typedNumber(token.text);
         if (!Number.isFinite(value)) throw badSyntax();
         return { type: 'literal', value };
       }
@@ -126,6 +168,7 @@ function parse(tokens: Token[]): Compiled {
         if (token.text !== '(') throw badSyntax();
         const node = expression();
         expect(')');
+        grouped.add(node);
         return node;
       }
       // Defined names, array constants, structured references.
@@ -151,12 +194,19 @@ function parse(tokens: Token[]): Compiled {
       if (!fn.ranges?.(i)) single(arg);
     });
     if (fn.volatile) volatile = true;
+    if (name === 'SUMIF' || name === 'AVERAGEIF') {
+      const summed = summedRef(args);
+      if (summed) refs.push(summed);
+    }
     return { type: 'call', name, args };
   }
 
   const node = single(expression());
   const rest = peek();
   if (rest) throw rest.type === 'op' && rest.text !== ':' ? badSyntax() : unsupported();
+  if (node.type === 'binary' && (node.op === '+' || node.op === '-') && !grouped.has(node)) {
+    node.last = true;
+  }
   return { node, refs, volatile };
 }
 
@@ -178,18 +228,4 @@ export function compile(formula: string): Compiled {
   }
   if (result instanceof FormulaError) throw result;
   return result;
-}
-
-/**
- * Whether a cell's formula can go into a file, where one that is not well formed spoils the
- * whole workbook. A file's own formula is always given back.
- */
-export function writable({ formula, unsupported }: Cell): boolean {
-  if (formula === undefined || unsupported) return true;
-  try {
-    compile(formula);
-    return true;
-  } catch (error) {
-    return !(error instanceof FormulaError) || error.code !== '#ERROR!';
-  }
 }

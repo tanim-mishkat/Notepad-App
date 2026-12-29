@@ -63,7 +63,9 @@ export function colIndex(name: string): number {
 export const cellName = (row: number, col: number) => `${colName(col)}${row + 1}`;
 
 const QUOTED = String.raw`'(?:[^']|'')+'`;
-const PLAIN = String.raw`[\p{L}\p{N}_.]+`;
+// Letters with their combining marks and joiners, as Bengali or Thai are written.
+const WORD = String.raw`\p{L}\p{M}\p{N}_.\u200c\u200d`;
+const PLAIN = String.raw`[${WORD}]+`;
 const PREFIX = String.raw`(?:${QUOTED}|(?:\[[^\]]*\])?${PLAIN}(?::${PLAIN})?)!`;
 const CELL = String.raw`\$?[A-Za-z]{1,3}\$?\d{1,7}`;
 const BODY = String.raw`(?:${CELL}(?::${CELL})?|\$?[A-Za-z]{1,3}:\$?[A-Za-z]{1,3}|\$?\d{1,7}:\$?\d{1,7})`;
@@ -71,15 +73,15 @@ const ERROR = String.raw`#(?:NULL!|DIV/0!|VALUE!|REF!|NAME\?|NUM!|N/A|CIRC!|SPIL
 
 const sticky = (source: string) => new RegExp(source, 'uy');
 
-const REF = sticky(String.raw`(${PREFIX})?(${BODY})(?![\p{L}\p{N}_.(!])`);
+const REF = sticky(String.raw`(${PREFIX})?(${BODY})(?![${WORD}(!])`);
 const PATTERNS: [Exclude<Token['type'], 'ref'>, RegExp][] = [
   ['space', sticky(String.raw`\s+`)],
   ['string', sticky(String.raw`"(?:[^"]|"")*"`)],
   ['error', sticky(String.raw`(?:${PREFIX})?${ERROR}`)],
   ['number', sticky(String.raw`(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?`)],
-  ['func', sticky(String.raw`[\p{L}_\\][\p{L}\p{N}_.]*(?=\()`)],
-  ['boolean', sticky(String.raw`(?:TRUE|FALSE|true|false|True|False)(?![\p{L}\p{N}_.(!])`)],
-  ['name', sticky(String.raw`(?:${PREFIX})?[\p{L}_\\][\p{L}\p{N}_.?\\]*`)],
+  ['func', sticky(String.raw`[\p{L}_\\][${WORD}]*(?=\()`)],
+  ['boolean', sticky(String.raw`(?:TRUE|FALSE|true|false|True|False)(?![${WORD}(!])`)],
+  ['name', sticky(String.raw`(?:${PREFIX})?[\p{L}_\\][${WORD}?\\]*`)],
   ['op', sticky(String.raw`<>|<=|>=|[-+*/^&=<>%(),:]`)],
 ];
 
@@ -161,7 +163,7 @@ export function tokenize(formula: string): Token[] {
 
 /** Whether a sheet name has to be quoted in a formula. */
 export const quoteSheet = (name: string) =>
-  /^[\p{L}_][\p{L}\p{N}_.]*$/u.test(name) &&
+  new RegExp(String.raw`^[\p{L}_][${WORD}]*$`, 'u').test(name) &&
   !/^([A-Za-z]{1,3}\d+|[Rr]\d*[Cc]\d*|TRUE|FALSE)$/i.test(name)
     ? name
     : `'${name.replaceAll("'", "''")}'`;
@@ -298,46 +300,3 @@ export const stripPrefixes = (formula: string) =>
         )
         .join('')
     : formula;
-
-const FUTURE: Record<string, string> = {
-  CONCAT: '_xlfn.',
-  TEXTJOIN: '_xlfn.',
-  IFNA: '_xlfn.',
-  IFS: '_xlfn.',
-  SWITCH: '_xlfn.',
-  MAXIFS: '_xlfn.',
-  MINIFS: '_xlfn.',
-  XLOOKUP: '_xlfn.',
-  XMATCH: '_xlfn.',
-  LET: '_xlfn.',
-  UNIQUE: '_xlfn.',
-  SEQUENCE: '_xlfn.',
-  SORT: '_xlfn._xlws.',
-  FILTER: '_xlfn._xlws.',
-};
-
-/** The formula as an `.xlsx` file stores it. */
-export function addPrefixes(formula: string): string {
-  let tokens: Token[];
-  try {
-    tokens = tokenize(formula);
-  } catch {
-    return formula;
-  }
-  return tokens
-    .map((token) =>
-      token.type === 'func' ? (FUTURE[token.text.toUpperCase()] ?? '') + token.text : token.text,
-    )
-    .join('');
-}
-
-/** A file's formula without the prefixes, where `addPrefixes` will put back the same ones. */
-export function fromFile(formula: string): string {
-  if (!formula.includes('_xl')) return formula;
-  try {
-    const plain = stripPrefixes(formula);
-    return addPrefixes(plain) === formula ? plain : formula;
-  } catch {
-    return formula;
-  }
-}

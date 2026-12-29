@@ -1,5 +1,7 @@
 import { cellsIn, draft, eachCell, getCell, type Draft } from './cells';
 import {
+  addUp,
+  CannotEvaluate,
   CellError,
   checkNumber,
   compare,
@@ -7,9 +9,12 @@ import {
   power,
   toNumber,
   toText,
+  UNKNOWN,
   type Area,
   type Context,
+  type Running,
   type Value,
+  type View,
 } from './functions';
 import { compile, type Compiled, type Node } from './parse';
 import { FormulaError } from './refs';
@@ -227,7 +232,7 @@ class Graph {
 }
 
 /** The dirty formulas each formula reads, found one at a time. */
-function precedents(graph: Graph, dirty: Set<number>) {
+function precedents(graph: Graph, dirty: Set<number>, done: (id: number) => boolean) {
   // Sorted rows of the dirty formulas in each column, and the columns of each sheet.
   const rows = new Map<number, number[]>();
   const columns = new Map<number, number[]>();
@@ -243,6 +248,29 @@ function precedents(graph: Graph, dirty: Set<number>) {
     list.push(rowOf(id));
   }
   for (const list of rows.values()) list.sort((a, b) => a - b);
+
+  // A finished formula changes nothing for the walk. Each column remembers where the finished
+  // ones lead, so that long ranges of formulas are not walked again for every reader.
+  const skips = new Map<number[], Int32Array>();
+  const unfinished = (list: number[], from: number, sheet: number, col: number) => {
+    let skip = skips.get(list);
+    if (!skip) {
+      skip = Int32Array.from(list, (_, i) => i);
+      skips.set(list, skip);
+    }
+    let at = from;
+    while (at < list.length) {
+      if (skip[at] !== at) at = skip[at]!;
+      else if (done(idOf(sheet, list[at]!, col))) skip[at] = ++at;
+      else break;
+    }
+    for (let i = from; i < at;) {
+      const next = skip[i]!;
+      skip[i] = at;
+      i = next === i ? i + 1 : next;
+    }
+    return at;
+  };
 
   return function* (id: number): Generator<number> {
     for (const { sheet, r0, c0, r1, c1 } of graph.formulas.get(id)!.areas) {
@@ -265,7 +293,13 @@ function precedents(graph: Graph, dirty: Set<number>) {
           if (list[mid]! < r0) at = mid + 1;
           else high = mid;
         }
-        for (; at < list.length && list[at]! <= r1; at++) yield idOf(sheet, list[at]!, col);
+        for (
+          at = unfinished(list, at, sheet, col);
+          at < list.length && list[at]! <= r1;
+          at = unfinished(list, at + 1, sheet, col)
+        ) {
+          yield idOf(sheet, list[at]!, col);
+        }
       }
     }
   };
@@ -286,8 +320,8 @@ function inOrder(
   dirty: Set<number>,
   visit: (group: number[], circular: boolean) => void,
 ) {
-  const reads = precedents(graph, dirty);
   const seen = new Map<number, Visit>();
+  const reads = precedents(graph, dirty, (id) => seen.get(id)?.open === false);
   const stack: Visit[] = [];
   const path: Visit[] = [];
   const enter = (id: number) => {
@@ -327,10 +361,44 @@ function inOrder(
   }
 }
 
-function contextOf(book: Workbook, sheets: Map<string, number>, host: number) {
+/** Caches of one recalculation can be turned off, to check them against doing without. */
+export const tuning = { caches: true };
+
+/** A column area from this tall on keeps a total that the next one carries on from. */
+const RUNNING_FROM = 32;
+
+interface Total {
+  /** The rows with numbers, and the totals up to each, snapped as `SUM` does and not. */
+  rows: number[];
+  sums: number[];
+  plain: number[];
+  /** The last row taken in. */
+  upto: number;
+  errorRow: number;
+  error: string;
+}
+
+/**
+ * What one recalculation remembers of the cells it has read. A range is only read once all
+ * its formulas are done, so nothing remembered changes before the recalculation ends.
+ */
+interface Memory {
+  views: Map<string, View>;
+  totals: Map<string, Total>;
+}
+
+/** A cell whose result depends on the reader's locale passes that on to all that read it. */
+function held(cell: Cell): Value | CellError {
+  if (cell.error === UNKNOWN) throw new CannotEvaluate();
+  return cell.error ? new CellError(cell.error) : cell.value;
+}
+
+function contextOf(book: Workbook, sheets: Map<string, number>, host: number, memory: Memory) {
   const cellValue = (cell: Cell | undefined): Value => {
-    if (cell?.error) throw new CellError(cell.error);
-    return cell?.value ?? null;
+    if (!cell) return null;
+    const value = held(cell);
+    if (value instanceof CellError) throw value;
+    return value;
   };
 
   function evaluate(node: Node): Value | Area {
@@ -348,9 +416,9 @@ function contextOf(book: Workbook, sheets: Map<string, number>, host: number) {
       }
       case 'unary':
         if (node.op === '+') return value(node.arg);
-        return node.op === '-' ? -toNumber(value(node.arg)) : toNumber(value(node.arg)) / 100;
+        return node.op === '-' ? -number(node.arg) : number(node.arg) / 100;
       case 'binary':
-        return binary(node.op, value(node.left), value(node.right));
+        return binary(node);
       case 'call':
         return FUNCTIONS[node.name]!.run(context, node.args);
     }
@@ -363,6 +431,44 @@ function contextOf(book: Workbook, sheets: Map<string, number>, host: number) {
     return context.at(result, 0, 0);
   }
 
+  const number = (node: Node) => toNumber(value(node), context.date1904);
+
+  function binary({ op, left, right, last }: Node & { type: 'binary' }): Value {
+    if (op === '+' || op === '-' || op === '*' || op === '/' || op === '^') {
+      // Each side is made a number before the next is looked at, errors and all.
+      const x = number(left);
+      const y = number(right);
+      if (op === '*') return checkNumber(x * y);
+      if (op === '^') return power(x, y);
+      if (op === '/') {
+        if (y === 0) throw new CellError('#DIV/0!');
+        return checkNumber(x / y);
+      }
+      const other = op === '+' ? y : -y;
+      // 0.1 + 0.2 - 0.3 is zero in a spreadsheet, when that is all the formula does.
+      return checkNumber(last ? addUp(x, other) : x + other);
+    }
+    const a = value(left);
+    const b = value(right);
+    switch (op) {
+      case '=':
+        return compare(a, b) === 0;
+      case '<>':
+        return compare(a, b) !== 0;
+      case '<':
+        return compare(a, b) < 0;
+      case '>':
+        return compare(a, b) > 0;
+      case '<=':
+        return compare(a, b) <= 0;
+      case '>=':
+        return compare(a, b) >= 0;
+    }
+    const text = toText(a) + toText(b);
+    if (text.length > 32_767) throw new CellError('#VALUE!');
+    return text;
+  }
+
   const context: Context = {
     date1904: !!book.date1904,
     value,
@@ -373,8 +479,8 @@ function contextOf(book: Workbook, sheets: Map<string, number>, host: number) {
     },
     each(area, visit) {
       cellsIn(book.sheets[area.sheet]!, area, (cell, row, col) => {
-        if (cell.error) visit(new CellError(cell.error), row, col);
-        else if (cell.value !== null) visit(cell.value, row, col);
+        const value = held(cell);
+        if (value !== null) visit(value, row, col);
       });
     },
     at: (area, row, col) =>
@@ -386,70 +492,104 @@ function contextOf(book: Workbook, sheets: Map<string, number>, host: number) {
         cols: Math.max(Math.min(area.c1 + 1, sheet.cols) - area.c0, 0),
       };
     },
+    view(area) {
+      const key = `${area.sheet},${area.r0},${area.c0},${area.r1},${area.c1}`;
+      let view = memory.views.get(key);
+      if (!view) {
+        view = { cells: [], memo: new Map() };
+        const { cells } = view;
+        context.each(area, (value, row, col) => cells.push({ row, col, value }));
+        if (tuning.caches) memory.views.set(key, view);
+      }
+      return view;
+    },
+    running(area): Running | undefined {
+      const { sheet, r0, c0, r1, c1 } = area;
+      if (!tuning.caches || c0 !== c1 || r1 - r0 < RUNNING_FROM) return;
+      const key = `${sheet},${c0},${r0}`;
+      let total = memory.totals.get(key);
+      if (!total) {
+        total = { rows: [], sums: [], plain: [], upto: r0 - 1, errorRow: Infinity, error: '' };
+        memory.totals.set(key, total);
+      }
+      if (r1 > total.upto) {
+        const { rows, sums, plain } = total;
+        context.each({ ...area, r0: total.upto + 1 }, (value, row) => {
+          if (value instanceof CellError) {
+            if (total.errorRow === Infinity) [total.errorRow, total.error] = [row, value.code];
+          } else if (typeof value === 'number') {
+            rows.push(row);
+            sums.push(addUp(sums[sums.length - 1] ?? 0, value));
+            plain.push((plain[plain.length - 1] ?? 0) + value);
+          }
+        });
+        total.upto = r1;
+      }
+      if (total.errorRow <= r1) throw new CellError(total.error);
+      let count = 0;
+      for (let high = total.rows.length; count < high;) {
+        const mid = (count + high) >> 1;
+        if (total.rows[mid]! <= r1) count = mid + 1;
+        else high = mid;
+      }
+      return { sum: total.sums[count - 1] ?? 0, plain: total.plain[count - 1] ?? 0, count };
+    },
   };
   return value;
 }
 
-function binary(op: string, a: Value, b: Value): Value {
-  switch (op) {
-    case '=':
-      return compare(a, b) === 0;
-    case '<>':
-      return compare(a, b) !== 0;
-    case '<':
-      return compare(a, b) < 0;
-    case '>':
-      return compare(a, b) > 0;
-    case '<=':
-      return compare(a, b) <= 0;
-    case '>=':
-      return compare(a, b) >= 0;
-    case '&': {
-      const text = toText(a) + toText(b);
-      if (text.length > 32_767) throw new CellError('#VALUE!');
-      return text;
-    }
-  }
-  const x = toNumber(a);
-  const y = toNumber(b);
-  switch (op) {
-    case '*':
-      return checkNumber(x * y);
-    case '/':
-      if (y === 0) throw new CellError('#DIV/0!');
-      return checkNumber(x / y);
-    case '^':
-      return power(x, y);
-  }
-  const sum = op === '+' ? x + y : x - y;
-  // 0.1 + 0.2 - 0.3 is zero in a spreadsheet.
-  return Math.abs(sum) < 1e-15 * Math.max(Math.abs(x), Math.abs(y)) ? 0 : checkNumber(sum);
+/** Whether a file's result and ours are the same, but for the last digits. */
+function agrees(file: Cell, value: Value, error: string | undefined): boolean {
+  if (file.error !== error) return false;
+  if (error) return true;
+  if (typeof file.value !== 'number' || typeof value !== 'number') return file.value === value;
+  const scale = Math.max(Math.abs(file.value), Math.abs(value));
+  return Math.abs(file.value - value) <= 1e-13 * scale;
 }
 
+/**
+ * What a workbook's values are: none yet (an edit), a file's cached results to check against
+ * (`check`), or cached results known to be stale, to be replaced (`replace`).
+ */
+export type Cached = 'check' | 'replace';
+
 /** Calculates the dirty formulas of a draft, writing the cells whose result changes. */
-function calculate(target: Draft, graph: Graph, dirty: Set<number>, importing = false) {
+function calculate(target: Draft, graph: Graph, dirty: Set<number>, cached?: Cached) {
   const { book } = target;
   const sheets = sheetIndex(book);
-  const contexts = book.sheets.map((_, i) => contextOf(book, sheets, i));
+  const memory: Memory = { views: new Map(), totals: new Map() };
+  const contexts = book.sheets.map((_, i) => contextOf(book, sheets, i, memory));
+  // Results of `TODAY` and of what reads it are not the file's to decide.
+  const changing = cached === 'check' ? graph.affected([]) : new Set<number>();
 
   inOrder(graph, dirty, (group, circular) => {
     for (const id of group) {
       const [s, row, col] = [sheetOf(id), rowOf(id), colOf(id)];
       const cell = getCell(book.sheets[s]!, row, col)!;
       const { compiled } = graph.formulas.get(id)!;
+      const hasResult = !!cell.error || cell.value !== null;
       let value: Value = null;
       let error: string | undefined;
+      let unknown = false;
       try {
         if (compiled instanceof FormulaError) error = compiled.code;
         else if (circular) error = '#CIRC!';
         else value = contexts[s]!(compiled.node) ?? 0;
       } catch (thrown) {
-        if (!(thrown instanceof CellError)) throw thrown;
-        error = thrown.code;
+        if (thrown instanceof CannotEvaluate) {
+          unknown = true;
+          error = UNKNOWN;
+        } else if (thrown instanceof CellError) error = thrown.code;
+        else throw thrown;
       }
-      // A file's own result is better than ours where we cannot do what it did.
-      const cached = !cell.error && cell.value !== null;
-      if (importing && (compiled instanceof FormulaError || (error === '#VALUE!' && cached))) {
+      // A file's own result is better than ours wherever we cannot, or do not, agree with it.
+      const checked = cached === 'check' && !changing.has(id);
+      const keep =
+        cached &&
+        (compiled instanceof FormulaError ||
+          (hasResult &&
+            (unknown || (checked ? !agrees(cell, value, error) : error === '#VALUE!'))));
+      if (keep) {
         target.set(s, row, col, { ...cell, unsupported: true });
         continue;
       }
@@ -467,15 +607,30 @@ const graphs = new WeakMap<Workbook, { graph: Graph; stamp: number }>();
 const remember = (book: Workbook, graph: Graph) => graphs.set(book, { graph, stamp: graph.stamp });
 
 /**
- * Recalculates every formula. With `importing`, the values in the workbook are a file's
- * cached ones, and formulas that cannot be evaluated are marked and keep theirs.
+ * Recalculates every formula. With `cached`, the values in the workbook are a file's, and
+ * formulas that cannot be evaluated to the same are marked and keep theirs.
  */
-export function recalc(book: Workbook, importing = false): Workbook {
+export function recalc(book: Workbook, cached?: Cached): Workbook {
   const graph = new Graph(book);
   const target = draft(book);
-  calculate(target, graph, new Set(graph.formulas.keys()), importing);
+  calculate(target, graph, new Set(graph.formulas.keys()), cached);
   // What was marked has left the graph.
-  if (!importing) remember(target.book, graph);
+  if (!cached) remember(target.book, graph);
+  return target.book;
+}
+
+export type Place = [sheet: number, row: number, col: number];
+
+/**
+ * For a workbook whose cells have moved: recalculates the formulas at `changed`, whose
+ * results may differ, and what depends on them.
+ */
+export function rework(book: Workbook, changed: Place[]): Workbook {
+  const graph = new Graph(book);
+  const target = draft(book);
+  const ids = changed.map(([sheet, row, col]) => idOf(sheet, row, col));
+  calculate(target, graph, graph.affected(ids));
+  remember(target.book, graph);
   return target.book;
 }
 

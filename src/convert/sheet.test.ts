@@ -17,8 +17,19 @@ const { draw, drawn } = vi.hoisted(() => {
   return { draw, drawn };
 });
 vi.mock('./lineRender', () => ({ createLineDrawer: async () => draw }));
+// Node has no workers: files are read and written here, by the code a worker would run.
+vi.mock('../editors/sheet/engine', async (importOriginal) => {
+  const { readBook, writeBook } = await import('../editors/sheet/engine/io');
+  return {
+    ...(await importOriginal<typeof import('../editors/sheet/engine')>()),
+    read: async (file: Blob, name: string) => readBook(await file.arrayBuffer(), name),
+    write: writeBook,
+  };
+});
 
 const SOURCES = ['xlsx', 'xls', 'ods', 'csv', 'tsv'] as const;
+/** Read, but not written. */
+const READ_ONLY = ['xlsm', 'xlsb'];
 const TARGETS = ['pdf', 'xlsx', 'csv', 'ods', 'xls', 'tsv', 'json', 'html', 'md', 'txt'];
 
 const sample = () =>
@@ -36,7 +47,7 @@ const latin1 = async (blob: Blob) => Buffer.from(await blob.arrayBuffer()).toStr
 
 describe('spreadsheet conversions', () => {
   it('lists the targets of every spreadsheet in menu order, without itself', () => {
-    for (const from of SOURCES) {
+    for (const from of [...SOURCES, ...READ_ONLY]) {
       expect(targetsFor(from)).toEqual(TARGETS.filter((to) => to !== from));
     }
     expect(['ods', 'tsv', 'json', 'xls'].map(formatLabel)).toEqual([
@@ -79,8 +90,9 @@ describe('spreadsheet conversions', () => {
 
   it('writes a Markdown table that shows each cell as text', async () => {
     const out = await convert(await file('csv'), 'md');
-    expect(await out.text()).toBe(
-      '| item | price |\n| --- | --- |\n| tea \\| \\<b\\> | 2.5 |\n| two<br>lines | 5 |\n',
+    // The note writer lines the columns up.
+    expect((await out.text()).replace(/ +/g, ' ').replace(/-+/g, '---')).toBe(
+      '| item | price |\n| --- | --- |\n| tea \\| \\<b> | 2.5 |\n| two<br>lines | 5 |\n',
     );
   });
 
@@ -89,9 +101,11 @@ describe('spreadsheet conversions', () => {
     expect(await out.text()).toBe('item\tprice\ntea | <b>\t2.5\ntwo lines\t5\n');
   });
 
-  it('refuses a Markdown table too big to be a note', async () => {
-    const csv = new File(['1\n'.repeat(2001)], 'long.csv');
-    await expect(convert(csv, 'md')).rejects.toMatchObject({
+  it.each([
+    ['many cells', '1\n'.repeat(10_001)],
+    ['many columns', `${'1,'.repeat(50)}1\n`],
+  ])('refuses a Markdown table of too %s to be a note', async (_, text) => {
+    await expect(convert(new File([text], 'long.csv'), 'md')).rejects.toMatchObject({
       name: 'SheetError',
       code: 'too-large',
     });
@@ -189,10 +203,18 @@ describe('sheet to PDF', () => {
   });
 
   it('has a size limit, said before any work', () => {
-    const book = setCell(setCell(emptyWorkbook(), 0, 0, 0, 'a'), 0, MAX_PDF_CELLS, 0, 'b');
+    const book = filled(MAX_PDF_CELLS + 1, 1, false);
     expect(() => sheetDocument(book, 't', draw)).toThrowError(
       expect.objectContaining({ code: 'too-large' }),
     );
+  });
+
+  it('cuts long runs of empty rows and columns to one', () => {
+    let book = setCell(emptyWorkbook(), 0, 0, 0, 'a');
+    book = setCell(book, 0, 9000, 500, 'b');
+    const [table] = tables(book).tables;
+    expect(table!.table.body).toHaveLength(3);
+    expect(table!.table.widths).toHaveLength(3);
   });
 
   it('makes a page for an empty sheet', async () => {

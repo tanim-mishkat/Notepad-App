@@ -4,3 +4,5 @@ coverage
 android
 ios
 pnpm-lock.yaml
+# Recorded answers, a case to a line.
+src/editors/sheet/engine/oracle.json

@@ -1,6 +1,6 @@
 import {
   display,
-  extent,
+  eachCell,
   getCell,
   read,
   SheetError,
@@ -16,7 +16,9 @@ import type { Convert } from './registry';
 // page goes left to right across pages before it goes on down.
 
 /** Empty cells included. pdfmake lays out on the main thread, about 0.2 ms a cell. */
-export const MAX_PDF_CELLS = 40_000;
+export const MAX_PDF_CELLS = 20_000;
+/** A longer run of empty rows or columns is cut to one, or it would make blank pages. */
+const MAX_EMPTY_RUN = 3;
 /** Cells in scripts the PDF font lacks are drawn as pictures, which cost far more. */
 const MAX_DRAWN = 4000;
 
@@ -51,25 +53,50 @@ interface Grid {
   header: boolean;
 }
 
-function gridOf(book: Workbook, sheet: Sheet, rows: number, cols: number): Grid {
+/** The rows or columns to print, given those that show something. */
+function printed(used: Set<number>): number[] {
+  const out: number[] = [];
+  let next = 0;
+  for (const index of [...used].sort((a, b) => a - b)) {
+    if (index - next > MAX_EMPTY_RUN) out.push(next);
+    else for (let empty = next; empty < index; empty++) out.push(empty);
+    out.push(index);
+    next = index + 1;
+  }
+  return out;
+}
+
+function shownArea(book: Workbook, sheet: Sheet) {
+  const rows = new Set<number>();
+  const cols = new Set<number>();
+  eachCell(sheet, (cell, row, col) => {
+    if (display(cell, book) === '') return;
+    rows.add(row);
+    cols.add(col);
+  });
+  return { rows: printed(rows), cols: printed(cols) };
+}
+
+function gridOf(book: Workbook, sheet: Sheet, rows: number[], cols: number[]): Grid {
   const text: string[][] = [];
   const numbers: boolean[][] = [];
-  let header = rows > 1;
+  let header = rows.length > 1;
   let named = false;
-  for (let row = 0; row < rows; row++) {
+  rows.forEach((row, r) => {
     text.push([]);
     numbers.push([]);
-    for (let col = 0; col < cols; col++) {
+    for (const col of cols) {
       const cell = getCell(sheet, row, col);
       // Composed accents are in the font more often than combining ones.
-      text[row]!.push(display(cell, book).normalize('NFC').replaceAll('\t', '    '));
-      numbers[row]!.push(typeof cell?.value === 'number');
-      if (row === 0 && text[0]![col] !== '') {
+      const shown = display(cell, book).normalize('NFC').replaceAll('\t', '    ');
+      text[r]!.push(shown);
+      numbers[r]!.push(typeof cell?.value === 'number');
+      if (r === 0 && shown !== '') {
         named = true;
         header &&= typeof cell?.value === 'string';
       }
     }
-  }
+  });
   return { text, numbers, header: header && named };
 }
 
@@ -192,13 +219,13 @@ export function sheetDocument(book: Workbook, title: string, draw: Draw) {
   const visible = book.sheets.filter((sheet) => !sheet.hidden);
   let cells = 0;
   const sized = visible.map((sheet) => {
-    const size = extent(sheet);
-    cells += size.rows * size.cols;
+    const area = shownArea(book, sheet);
+    cells += area.rows.length * area.cols.length;
     if (cells > MAX_PDF_CELLS) {
       const limit = MAX_PDF_CELLS.toLocaleString('en');
       throw new SheetError('too-large', `Too large for a PDF: at most ${limit} cells`);
     }
-    return { sheet, ...size };
+    return { sheet, ...area };
   });
   const sections = sized.map(({ sheet, rows, cols }) =>
     section(sheet.name.normalize('NFC'), gridOf(book, sheet, rows, cols), draw),

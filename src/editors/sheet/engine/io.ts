@@ -1,17 +1,19 @@
-import { CFB, read, write, type CellObject, type WorkBook, type WorkSheet } from 'xlsx';
+import { CFB, read, SSF, write, type CellObject, type WorkBook, type WorkSheet } from 'xlsx';
 import { escapeHtml } from '../../../convert/shared';
 import { extOf } from '../../../db/kinds';
-import { decodeText } from '../../../db/text';
-import { recalc } from './calc';
-import { countCells, eachCell, extent, getCell, newSheet, putCell } from './cells';
+import { decodeText, isBinary } from '../../../db/text';
+import { recalc, type Cached } from './calc';
+import { countCells, eachCell, extent, getCell, newSheet, putCell, validMerges } from './cells';
 import { readDelimited, writeDelimited } from './csv';
 import { renameSheet, sheetNameProblem } from './edit';
 import { display, isDateFormat } from './format';
+import { UNKNOWN } from './functions';
 import { ODS_MIME, readOds, writeOds } from './ods';
-import { writable } from './parse';
-import { addPrefixes, cellName, fromFile, shiftRefs } from './refs';
+import { validFormat } from './numfmt';
+import { cellName, quoteSheet, rewrite, shiftRefs } from './refs';
 import { MAX_CELLS, MAX_COLS, MAX_FILE_BYTES, MAX_ROWS, SheetError } from './types';
 import type { Cell, Sheet, Workbook, WriteFormat, WriteOptions } from './types';
+import { addPrefixes, fromFile, savedAs } from './xlsxFormula';
 import { attributesOf, unescapeXml } from './xml';
 import { unzip, zip, type Entries } from './zip';
 
@@ -24,6 +26,9 @@ const MAX_GRID = 20_000_000;
 /** Cells laid out as a table, holes included. */
 const MAX_TABLE = 500_000;
 const MAX_TEXT = 32_767;
+/** SheetJS never finishes writing a longer record of an `.xls`. */
+const MAX_XLS_TEXT = 4_100;
+const MAX_XLS_MERGES = 1_027;
 /**
  * A column width in a file counts digits of the default font: 7 px in Excel's own, which the
  * files we write are made to declare too.
@@ -77,7 +82,23 @@ const tooLarge = (message?: string): never => {
   throw new SheetError('too-large', message);
 };
 
+/** Excel's built-in date formats that SheetJS takes for two-digit years or a lost colon. */
+const DATE_FORMATS = { 14: 'm/d/yyyy', 22: 'm/d/yyyy h:mm', 47: 'mm:ss.0' };
+
+const BUILTIN_FORMATS = (() => {
+  const table = SSF.get_table() as Record<number, string>;
+  return { ...table, ...DATE_FORMATS };
+})();
+
+/** SheetJS keeps one table of number formats: unreset, one file's go into the next. */
+function resetFormats() {
+  const table = SSF.get_table() as Record<number, string>;
+  for (const id of Object.keys(table)) delete table[Number(id)];
+  Object.assign(table, BUILTIN_FORMATS);
+}
+
 function parseWith(bytes: Uint8Array): WorkBook {
+  resetFormats();
   try {
     return read(bytes, SHEETJS);
   } catch (error) {
@@ -88,15 +109,56 @@ function parseWith(bytes: Uint8Array): WorkBook {
   }
 }
 
-function toCell(source: CellObject): Cell | undefined {
+/** What the binary formats' formulas need: whole columns and rows, and no needless quotes. */
+function tidied(formula: string): string {
+  if (!/'|65536|\$IV\$/.test(formula)) return formula;
+  return rewrite(formula, (ref) => {
+    const { a, b, sheet, sheet2, external, prefix } = ref;
+    let next = ref;
+    if (
+      prefix.startsWith("'") &&
+      !external &&
+      sheet2 === undefined &&
+      quoteSheet(sheet!) === sheet
+    ) {
+      next = { ...next, prefix: `${sheet}!` };
+    }
+    if (b && a.row === 0 && b.row === 65_535 && a.rowAbs && b.rowAbs && a.col !== undefined) {
+      next = {
+        ...next,
+        a: { col: a.col, colAbs: a.colAbs },
+        b: { col: b.col, colAbs: b.colAbs },
+      };
+    } else if (b && a.col === 0 && b.col === 255 && a.colAbs && b.colAbs && a.row !== undefined) {
+      next = {
+        ...next,
+        a: { row: a.row, rowAbs: a.rowAbs },
+        b: { row: b.row, rowAbs: b.rowAbs },
+      };
+    }
+    return next === ref ? undefined : next;
+  });
+}
+
+type Source = 'xlsx' | 'xlsb' | 'xls';
+
+function toCell(source: CellObject, from: Source): Cell | undefined {
   const cell: Cell = { value: null };
   if (source.t === 'e') cell.error = ERRORS[source.v as number] ?? '#VALUE!';
   else if (source.t !== 'z' && source.v !== undefined) {
     cell.value = source.v as string | number | boolean;
   }
-  if (typeof source.z === 'string' && source.z !== 'General') cell.format = source.z;
+  let format = typeof source.z === 'string' ? source.z : 'General';
+  // `.xlsb` gives only SheetJS's own reading of the built-in formats.
+  if (from === 'xlsb') format = format.replace(/^m\/d\/yy($| h:mm$)/, 'm/d/yyyy$1');
+  if (format === 'mmss.0') format = DATE_FORMATS[47];
+  // Excel refuses a file that holds a format it cannot read.
+  if (format !== 'General' && validFormat(format)) cell.format = format;
   if (source.f) {
-    cell.formula = fromFile(source.f.replace(/^=/, ''));
+    const formula = source.f.replace(/^=/, '');
+    cell.formula = fromFile(from === 'xlsx' ? formula : tidied(formula));
+    // How SheetJS renders what it could not resolve.
+    if (formula.includes('SH33TJS')) cell.unsupported = true;
     if (source.F) {
       cell.array = source.F;
       cell.unsupported = true;
@@ -106,34 +168,57 @@ function toCell(source: CellObject): Cell | undefined {
   return cell.value === null && !cell.error && cell.formula === undefined ? undefined : cell;
 }
 
-function fromSheetJs(source: WorkBook, extras: SheetExtra[]): Workbook {
+function fromSheetJs(source: WorkBook, extras: SheetExtra[], from: Source): Workbook {
   let count = 0;
   const sheets = source.SheetNames.map((name, index) => {
     const ws = source.Sheets[name] as WorkSheet;
     const extra = extras[index] ?? {};
     const sheet = newSheet(name);
-    // `forEach` skips the holes, however far apart the cells lie.
-    (ws['!data'] ?? []).forEach((line, row) => {
-      line?.forEach((value, col) => {
-        const cell = value && row < MAX_ROWS && col < MAX_COLS ? toCell(value) : undefined;
-        if (!cell) return;
+    // By key: `forEach` visits every index of a sparse array, however far apart the cells.
+    const data = ws['!data'] ?? [];
+    for (const key of Object.keys(data)) {
+      const row = Number(key);
+      const line = data[row];
+      if (!line || row >= MAX_ROWS) continue;
+      for (const inner of Object.keys(line)) {
+        const col = Number(inner);
+        const value = line[col];
+        const cell = value && col < MAX_COLS ? toCell(value, from) : undefined;
+        if (!cell) continue;
         const shared = extra.formulas?.get(`${row},${col}`);
         if (shared !== undefined) cell.formula = fromFile(shared);
         if (++count > MAX_CELLS) tooLarge();
         putCell(sheet, row, col, cell);
-      });
-    });
-    for (const { s, e } of ws['!merges'] ?? []) {
-      if (!(s.r >= 0 && s.c >= 0 && e.r < MAX_ROWS && e.c < MAX_COLS)) continue;
-      (sheet.merges ??= []).push({ r0: s.r, c0: s.c, r1: e.r, c1: e.c });
-      sheet.rows = Math.max(sheet.rows, e.r + 1);
-      sheet.cols = Math.max(sheet.cols, e.c + 1);
+      }
+    }
+    const merges = validMerges(
+      (ws['!merges'] ?? []).flatMap(({ s, e }) =>
+        s.r >= 0 && s.c >= 0 && e.r < MAX_ROWS && e.c < MAX_COLS
+          ? [{ r0: s.r, c0: s.c, r1: e.r, c1: e.c }]
+          : [],
+      ),
+    );
+    if (merges.length) sheet.merges = merges;
+    for (const { r1, c1 } of merges) {
+      sheet.rows = Math.max(sheet.rows, r1 + 1);
+      sheet.cols = Math.max(sheet.cols, c1 + 1);
     }
     ws['!cols']?.forEach((column, col) => {
+      if (col >= MAX_COLS) return;
       // SheetJS guesses the digit width for `wpx`, often wrongly.
       const px = column?.width ? column.width * CHAR_PX : column?.wpx;
-      if (px && col < MAX_COLS) (sheet.colWidths ??= {})[col] = Math.round(px);
+      if (px) (sheet.colWidths ??= {})[col] = Math.round(px);
+      if (column?.hidden) (sheet.hiddenCols ??= []).push(col);
     });
+    const rows = ws['!rows'] ?? [];
+    for (const key of Object.keys(rows)) {
+      const row = Number(key);
+      const { hpt, hidden } = rows[row] ?? {};
+      if (row >= MAX_ROWS) continue;
+      // SheetJS takes points for pixels. 15 points is the height of an ordinary row.
+      if (hpt && hpt !== 15) (sheet.rowHeights ??= {})[row] = Math.round((hpt * 4) / 3);
+      if (hidden) (sheet.hiddenRows ??= []).push(row);
+    }
     if (source.Workbook?.Sheets?.[index]?.Hidden) sheet.hidden = true;
     if (extra.frozenRows) sheet.frozenRows = extra.frozenRows;
     if (extra.frozenCols) sheet.frozenCols = extra.frozenCols;
@@ -200,12 +285,79 @@ function sharedFormulas(xml: string): Map<string, string> | undefined {
   return formulas;
 }
 
-async function readXlsx(entries: Entries): Promise<Workbook> {
+/** Records of an `.xlsb` part without those of one type. */
+function withoutRecords(bytes: Uint8Array, type: number): Uint8Array<ArrayBuffer> | undefined {
+  const kept: Uint8Array[] = [];
+  let from = 0;
+  for (let at = 0; at < bytes.length;) {
+    const start = at;
+    let id = bytes[at++]!;
+    if (id & 0x80) id = (id & 0x7f) | ((bytes[at++]! & 0x7f) << 7);
+    let length = 0;
+    for (let shift = 0; shift < 28; shift += 7) {
+      const byte = bytes[at++]!;
+      length |= (byte & 0x7f) << shift;
+      if (!(byte & 0x80)) break;
+    }
+    at += length;
+    if (id !== type) continue;
+    kept.push(bytes.subarray(from, start));
+    from = at;
+  }
+  if (!from) return;
+  kept.push(bytes.subarray(from));
+  const out = new Uint8Array(kept.reduce((size, part) => size + part.length, 0));
+  let size = 0;
+  for (const part of kept) {
+    out.set(part, size);
+    size += part.length;
+  }
+  return out;
+}
+
+/** Tells SheetJS how Excel's built-in date formats read, as a file's own formats would. */
+function withDateFormats(styles: string): string {
+  const added = Object.entries(DATE_FORMATS)
+    .filter(([id]) => !new RegExp(`\\bnumFmtId=["']${id}["'] [^<>]*formatCode`).test(styles))
+    .filter(([id]) => !new RegExp(`formatCode=[^<>]*\\bnumFmtId=["']${id}["']`).test(styles))
+    .map(([id, code]) => `<numFmt numFmtId="${id}" formatCode="${code}"/>`)
+    .join('');
+  const plain = styles.replace(/<(?:\w+:)?numFmts\b[^<>]*\/>/, '');
+  const list = /<(?:\w+:)?numFmts\b[^<>]*>/;
+  return list.test(plain)
+    ? plain.replace(list, (tag) => tag + added)
+    : plain.replace(/<(?:\w+:)?styleSheet\b[^<>]*>/, (tag) => `${tag}<numFmts>${added}</numFmts>`);
+}
+
+/** A formula's text result, up to the text itself. Every part stops at the next tag. */
+const TEXT_RESULT =
+  /(<(?:\w+:)?c\b[^<>]*\bt=["']str["'][^<>]*>\s*(?:<(?:\w+:)?f\b[^<>]*(?:\/>|>[^<]*<\/(?:\w+:)?f>)\s*)?<(?:\w+:)?v>)([^<]*)/g;
+
+/** SheetJS decodes these twice, unlike any other text: escaped once more, they come out right. */
+const encodedAgain = (xml: string) =>
+  xml.replace(
+    TEXT_RESULT,
+    (_, start: string, text: string) =>
+      start + text.replaceAll('&', '&amp;').replace(/_(?=x)/g, '_x005F_'),
+  );
+
+/** BrtHLink: SheetJS visits every cell that a link covers. */
+const XLSB_LINK = 0x01ee;
+
+async function readXlsx(entries: Entries): Promise<{ book: Workbook; stale?: boolean }> {
   const parts = sheetParts(entries);
   const extras: SheetExtra[] = [];
   let elements = 0;
+  const encoder = new TextEncoder();
+  const styles = entries.get('xl/styles.xml');
+  if (styles) entries.set('xl/styles.xml', encoder.encode(withDateFormats(decoder.decode(styles))));
   // Patterns here stop at the next `<`, so that unclosed tags do not take quadratic time.
   for (const [name, bytes] of entries) {
+    if (/^xl\/\w*sheets\/[^/]*\.bin$/i.test(name)) {
+      const stripped = withoutRecords(bytes, XLSB_LINK);
+      if (stripped) entries.set(name, stripped);
+      continue;
+    }
     if (!/^xl\/(work|chart|macro|dialog)sheets\/[^/]*\.xml$/i.test(name)) continue;
     let xml = decoder.decode(bytes);
     for (const match of xml.matchAll(/<(?:\w+:)?c[\s/>]/g)) {
@@ -216,9 +368,9 @@ async function readXlsx(entries: Entries): Promise<Workbook> {
       if (Number(last) > MAX_COLS) throw new SheetError('unreadable');
     }
     // And visits every cell a link covers, which can be the whole sheet. Links are not kept.
-    if (xml.includes('hyperlink')) {
-      xml = xml.replace(/<(?:\w+:)?hyperlink\b[^<>]*>/g, '');
-      entries.set(name, new TextEncoder().encode(xml));
+    if (xml.includes('hyperlink') || /\bt=["']str["']/.test(xml)) {
+      xml = encodedAgain(xml.replace(/<(?:\w+:)?hyperlink\b[^<>]*>/g, ''));
+      entries.set(name, encoder.encode(xml));
     }
     const index = parts.indexOf(name);
     if (index < 0) continue;
@@ -231,8 +383,13 @@ async function readXlsx(entries: Entries): Promise<Workbook> {
       frozenCols: frozen ? Number(xSplit) || undefined : undefined,
     };
   }
+  // Its writer asks for all formulas to be calculated: the results it holds are placeholders.
+  const stale = /<(?:\w+:)?calcPr\b[^<>]*\bfullCalcOnLoad=["'](?:1|true)["']/.test(
+    decoder.decode(entries.get('xl/workbook.xml')),
+  );
+  const from = entries.has('xl/workbook.bin') ? 'xlsb' : 'xlsx';
   // Already unpacked, so SheetJS inflates nothing.
-  return fromSheetJs(parseWith(await zip(entries, () => true)), extras);
+  return { book: fromSheetJs(parseWith(await zip(entries, () => true)), extras, from), stale };
 }
 
 /** Frozen panes of a BIFF8 workbook, which SheetJS does not read. */
@@ -262,8 +419,47 @@ function xlsPanes(stream: Uint8Array): SheetExtra[] {
   return sheets;
 }
 
+/**
+ * Changes, in place, what SheetJS would get wrong in a BIFF8 stream: a link that covers many
+ * cells takes it cell by cell, and a reference into another file reads as one into this one.
+ */
+function neutralise(stream: Uint8Array): boolean {
+  const view = new DataView(stream.buffer, stream.byteOffset, stream.byteLength);
+  /** Whether each book that references can point into is another file. */
+  const other: boolean[] = [];
+  let changed = false;
+  for (let at = 0; at + 4 <= stream.length;) {
+    const type = view.getUint16(at, true);
+    const length = view.getUint16(at + 2, true);
+    const start = at + 4;
+    if ((at = start + length) > stream.length) break;
+    if (type === 0x01b8 || type === 0x0800) {
+      // The link's range (first and last row, then column) shrinks to its first cell.
+      const range = start + (type === 0x0800 ? 2 : 0);
+      if (range + 8 > at) continue;
+      view.setUint16(range + 2, view.getUint16(range, true), true);
+      view.setUint16(range + 6, view.getUint16(range + 4, true), true);
+      changed = true;
+    } else if (type === 0x01ae && length >= 4) {
+      const kind = view.getUint16(start + 2, true);
+      other.push(kind !== 0x0401 && kind !== 0x3a01);
+    } else if (type === 0x0017 && length >= 2) {
+      for (let entry = start + 2; entry + 6 <= at; entry += 6) {
+        if (!other[view.getUint16(entry, true)]) continue;
+        // No sheet: SheetJS then reads the reference as `#REF!`.
+        view.setInt16(entry + 2, -1, true);
+        view.setInt16(entry + 4, -1, true);
+        changed = true;
+      }
+    }
+  }
+  return changed;
+}
+
 function readXls(bytes: Uint8Array): Workbook {
   let extras: SheetExtra[] = [];
+  let source = bytes;
+  let stream: Uint8Array | undefined;
   if (bytes[0] === 0xd0) {
     let container;
     try {
@@ -275,54 +471,63 @@ function readXls(bytes: Uint8Array): Workbook {
     if (CFB.find(container, '/EncryptedPackage') || CFB.find(container, '/EncryptionInfo')) {
       throw new SheetError('password-protected');
     }
-    const stream = CFB.find(container, '/Workbook') ?? CFB.find(container, '/Book');
-    if (!stream) throw new SheetError('unsupported');
-    extras = xlsPanes(Uint8Array.from(stream.content));
+    const found = CFB.find(container, '/Workbook') ?? CFB.find(container, '/Book');
+    if (!found) throw new SheetError('unsupported');
+    stream = Uint8Array.from(found.content);
+  } else if (bytes[0] === 0x09) stream = bytes.slice();
+  if (stream) {
+    extras = xlsPanes(stream);
+    // SheetJS also reads the bare stream, without its container.
+    if (neutralise(stream)) source = stream;
   }
-  return fromSheetJs(parseWith(bytes), extras);
+  return fromSheetJs(parseWith(source), extras, 'xls');
 }
 
-async function parse(bytes: Uint8Array<ArrayBuffer>, ext: string): Promise<Workbook> {
+async function parse(
+  bytes: Uint8Array<ArrayBuffer>,
+  ext: string,
+): Promise<{ book: Workbook; stale?: boolean }> {
   const starts = (...head: number[]) => head.every((byte, i) => bytes[i] === byte);
   const delimited = ext === 'csv' || ext === 'tsv' || ext === 'txt';
-  const empty = { sheets: [newSheet('Sheet1')] };
   if (!bytes.length) {
-    if (delimited) return empty;
+    if (delimited) return { book: { sheets: [newSheet('Sheet1')] } };
     throw new SheetError('unreadable');
   }
   if (starts(0x50, 0x4b, 0x03, 0x04)) {
     const entries = await unzip(bytes);
     const mimetype = decoder.decode(entries.get('mimetype') ?? new Uint8Array());
-    if (mimetype.startsWith(ODS_MIME)) return readOds(entries, MAX_CELLS);
+    if (mimetype.startsWith(ODS_MIME)) return { book: readOds(entries, MAX_CELLS) };
     if (entries.has('xl/workbook.xml') || entries.has('xl/workbook.bin')) return readXlsx(entries);
-    if (entries.has('content.xml')) return readOds(entries, MAX_CELLS);
+    if (entries.has('content.xml')) return { book: readOds(entries, MAX_CELLS) };
     throw new SheetError('unsupported');
   }
   if (starts(0xd0, 0xcf, 0x11, 0xe0) || (bytes[0] === 0x09 && bytes[1]! <= 0x08 && !bytes[3])) {
-    return readXls(bytes);
+    return { book: readXls(bytes) };
   }
   if (!delimited) {
     // Programs that export "Excel" often write a web page or XML under that name.
     const head = decodeText(bytes.slice(0, 1024).buffer).trimStart();
-    if ((ext === 'xls' || ext === 'xml') && head.startsWith('<')) return readXls(bytes);
+    if ((ext === 'xls' || ext === 'xml') && head.startsWith('<')) return { book: readXls(bytes) };
     // A workbook format that does not open like one is damaged, not text.
     if (['xlsx', 'xlsm', 'xlsb', 'ods'].includes(ext)) throw new SheetError('unreadable');
   }
+  // Decoding drops NULs, so they are looked for first. Text also has next to no other controls.
+  const binary = isBinary(bytes);
   const text = decodeText(bytes.buffer);
-  // Text has next to no control characters.
+  const start = text.slice(0, 4096);
   // eslint-disable-next-line no-control-regex
-  if ((text.slice(0, 4096).match(/[\u0001-\u0008\u000e-\u001a\u001c-\u001f]/g)?.length ?? 0) > 4) {
-    throw new SheetError('unsupported');
-  }
-  return { sheets: [readDelimited(text, ext === 'tsv', MAX_CELLS)] };
+  const controls = start.match(/[\u0001-\u0008\u000e-\u001a\u001c-\u001f]/g)?.length ?? 0;
+  if (binary || controls > 4) throw new SheetError('unsupported');
+  return { book: { sheets: [readDelimited(text, ext === 'tsv', MAX_CELLS)] } };
 }
 
 export async function readBook(buffer: ArrayBuffer, name: string): Promise<Workbook> {
   if (buffer.byteLength > MAX_FILE_BYTES) tooLarge();
-  const book = await parse(new Uint8Array(buffer), extOf(name));
+  const { book, stale } = await parse(new Uint8Array(buffer), extOf(name));
   if (!book.sheets.length) throw new SheetError('unreadable');
   if (book.sheets.reduce((total, sheet) => total + countCells(sheet), 0) > MAX_CELLS) tooLarge();
-  return recalc(book, true);
+  const cached: Cached = stale ? 'replace' : 'check';
+  return recalc(book, cached);
 }
 
 /** The name as a sheet may be called in a file, unlike the others in `book`. */
@@ -333,9 +538,11 @@ function cleanName(book: Workbook, name: string, index: number): string {
       .slice(0, 31)
       .replace(/^'+|'+$/g, '')
       .trim() || 'Sheet';
-  let next = base;
+  // Cutting may have split a character in two.
+  const whole = (text: string) => text.replace(/\p{Surrogate}/gu, '');
+  let next = whole(base);
   for (let n = 2; sheetNameProblem(book, next, index); n++) {
-    next = `${base.slice(0, 31 - ` (${n})`.length)} (${n})`;
+    next = `${whole(base.slice(0, 31 - ` (${n})`.length))} (${n})`;
   }
   return next;
 }
@@ -348,31 +555,60 @@ function withValidNames(book: Workbook): Workbook {
   }, book);
 }
 
-/**
- * A link to another workbook by its number, as `.xlsx` stores them. The list of those workbooks
- * is not kept, and Excel refuses to open a file that uses a number missing from it.
- */
-const NUMBERED_LINK = /(?<![\p{L}\p{N}_\]])'?\[\d+\]/u;
+interface Limits {
+  rows: number;
+  cols: number;
+  text: number;
+  tooLong: string;
+  /** How the format writes a character that would not be read back. */
+  escape?: (text: string) => string;
+}
 
-function toSheetJs(cell: Cell): CellObject {
+const XLSX_LIMITS: Limits = {
+  rows: MAX_ROWS,
+  cols: MAX_COLS,
+  text: MAX_TEXT,
+  tooLong: 'A cell holds more text than Excel allows',
+  // `_x000D_` in a file stands for the character with that code.
+  escape: (text) => text.replace(/_(?=x[\dA-Fa-f]{4}_)/g, '_x005F_'),
+};
+
+const XLS_LIMITS: Limits = {
+  rows: 65_536,
+  cols: 256,
+  text: MAX_XLS_TEXT,
+  tooLong: 'Some text is too long for .xls. Save as .xlsx',
+};
+
+function textCell(text: string, { text: longest, tooLong, escape }: Limits): CellObject {
+  if (text.length > longest) tooLarge(tooLong);
+  // Half a character, or one XML forbids, would make the file unreadable.
+  const clean = text.replace(/[\p{Surrogate}\ufffe\uffff]/gu, '\ufffd');
+  return { t: 's', v: escape ? escape(clean) : clean };
+}
+
+function toSheetJs(cell: Cell, limits: Limits): CellObject {
   const { value, formula, format, error, array } = cell;
-  if (formula !== undefined && !writable(cell)) return { t: 's', v: `=${formula}` };
+  const saved = formula === undefined ? 'value' : savedAs(cell);
+  if (saved === 'text') return textCell(`=${formula}`, limits);
   let out: CellObject;
-  if (error) out = { t: 'e', v: errorCode(error) };
-  else if (typeof value === 'number') out = { t: 'n', v: value };
-  else if (typeof value === 'boolean') out = { t: 'b', v: value };
-  else if (typeof value === 'string') {
-    if (value.length > MAX_TEXT) tooLarge('A cell holds more text than Excel allows');
-    out = { t: 's', v: value };
-  } else out = { t: 'z' };
+  if (error) out = { t: 'e', v: error === UNKNOWN ? 15 : errorCode(error) };
+  else if (typeof value === 'number') {
+    out = Number.isFinite(value) ? { t: 'n', v: value } : { t: 'e', v: 36 };
+  } else if (typeof value === 'boolean') out = { t: 'b', v: value };
+  else if (typeof value === 'string') out = textCell(value, limits);
+  else out = { t: 'z' };
   if (format) out.z = format;
-  // Such a formula is given up for its last result.
-  if (formula !== undefined && !NUMBERED_LINK.test(formula)) out.f = addPrefixes(formula);
-  if (array) out.F = array;
+  if (saved === 'formula') {
+    const stored = addPrefixes(formula!);
+    out.f = limits.escape ? limits.escape(stored) : stored;
+    if (array) out.F = array;
+  }
   return out;
 }
 
-function toWorkBook(book: Workbook, limits: { rows: number; cols: number }): WorkBook {
+function toWorkBook(book: Workbook, limits: Limits): WorkBook {
+  resetFormats();
   let area = 0;
   const sheets = book.sheets.map((sheet) => {
     const { rows, cols } = extent(sheet);
@@ -382,18 +618,25 @@ function toWorkBook(book: Workbook, limits: { rows: number; cols: number }): Wor
     if ((area += rows * cols) > MAX_GRID) tooLarge('The cells are too far apart to save as Excel');
     // SheetJS expects an array for every row in range, empty ones too.
     const data: CellObject[][] = Array.from({ length: rows }, () => []);
-    eachCell(sheet, (cell, row, col) => (data[row]![col] = toSheetJs(cell)));
+    eachCell(sheet, (cell, row, col) => (data[row]![col] = toSheetJs(cell, limits)));
     const ws: WorkSheet = { '!data': data };
     if (rows) ws['!ref'] = `A1:${cellName(rows - 1, cols - 1)}`;
     ws['!merges'] = sheet.merges?.map(({ r0, c0, r1, c1 }) => ({
       s: { r: r0, c: c0 },
       e: { r: r1, c: c1 },
     }));
-    const widths = Object.entries(sheet.colWidths ?? {});
-    if (widths.length) {
-      ws['!cols'] = [];
-      for (const [col, px] of widths) ws['!cols'][Number(col)] = { width: px / CHAR_PX };
+    const columns: NonNullable<WorkSheet['!cols']> = [];
+    for (const [col, px] of Object.entries(sheet.colWidths ?? {})) {
+      columns[Number(col)] = { width: px / CHAR_PX };
     }
+    for (const col of sheet.hiddenCols ?? []) columns[col] = { ...columns[col], hidden: true };
+    if (columns.length) ws['!cols'] = columns;
+    const lines: NonNullable<WorkSheet['!rows']> = [];
+    for (const [row, px] of Object.entries(sheet.rowHeights ?? {})) {
+      lines[Number(row)] = { hpt: (px * 3) / 4 };
+    }
+    for (const row of sheet.hiddenRows ?? []) lines[row] = { ...lines[row], hidden: true };
+    if (lines.length) ws['!rows'] = lines;
     return [sheet.name, ws] as const;
   });
   return {
@@ -420,7 +663,7 @@ function paneXml({ frozenRows = 0, frozenCols = 0 }: Sheet): string {
 }
 
 async function writeXlsx(book: Workbook): Promise<Uint8Array<ArrayBuffer>> {
-  const source = toWorkBook(book, { rows: MAX_ROWS, cols: MAX_COLS });
+  const source = toWorkBook(book, XLSX_LIMITS);
   const options = { bookType: 'xlsx', type: 'array', bookSST: true, compression: false } as const;
   const entries = await unzip(new Uint8Array(write(source, options) as ArrayBuffer));
   // SheetJS declares 12 pt Calibri, where Excel's default is 11.
@@ -444,8 +687,18 @@ const XLS_FONT = [0x31, 0, 0x1a, 0, 240, 0, 0, 0, 0, 0, 0x90, 1];
 
 /** Legacy `.xls`: values only, as SheetJS writes no BIFF formulas. */
 function writeXls(book: Workbook): Uint8Array<ArrayBuffer> {
-  const source = toWorkBook(book, { rows: 65_536, cols: 256 });
-  const options = { bookType: 'biff8', type: 'array', bookSST: true } as const;
+  if (book.sheets.some((sheet) => (sheet.merges?.length ?? 0) > MAX_XLS_MERGES)) {
+    tooLarge('Too many merged cells for .xls. Save as .xlsx');
+  }
+  const source = toWorkBook(book, XLS_LIMITS);
+  // SheetJS searches the shared string table from the start for every cell, but without the
+  // table it keeps only 255 characters of a text.
+  const bookSST = Object.values(source.Sheets).some((sheet) =>
+    sheet['!data']!.some((row) =>
+      row.some((cell) => cell?.t === 's' && (cell.v as string).length > 255),
+    ),
+  );
+  const options = { bookType: 'biff8', type: 'array', bookSST } as const;
   const bytes = new Uint8Array(write(source, options) as ArrayBuffer);
   // Arial 10, the default of these files, has digits as wide as the widths assume.
   const at = bytes.findIndex((_, i) => XLS_FONT.every((byte, k) => bytes[i + k] === byte));

@@ -3,7 +3,7 @@ import type { Kind } from './types';
 const EXTENSIONS: Partial<Record<Kind, string[]>> = {
   note: ['md', 'markdown', 'txt'],
   doc: ['docx', 'doc', 'odt', 'rtf'],
-  sheet: ['xlsx', 'xls', 'csv', 'tsv', 'ods'],
+  sheet: ['xlsx', 'xlsm', 'xlsb', 'xls', 'csv', 'tsv', 'ods'],
   pdf: ['pdf'],
   image: [
     'png',
@@ -34,6 +34,8 @@ const MIME_TYPES: Partial<Record<Kind, string[]>> = {
   sheet: [
     'application/vnd.ms-excel',
     'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    'application/vnd.ms-excel.sheet.macroenabled.12',
+    'application/vnd.ms-excel.sheet.binary.macroenabled.12',
     'application/vnd.oasis.opendocument.spreadsheet',
     'text/csv',
     'text/tab-separated-values',

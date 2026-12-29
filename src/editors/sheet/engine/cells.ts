@@ -48,6 +48,32 @@ export function extent(sheet: Sheet): { rows: number; cols: number } {
   return { rows, cols };
 }
 
+/** Merges as Excel accepts them: of more than one cell, none overlapping. */
+export function validMerges(merges: Range[]): Range[] {
+  // Those kept so far that may still reach down, by column: they never overlap.
+  const open: Range[] = [];
+  return [...merges]
+    .sort((a, b) => a.r0 - b.r0)
+    .filter((merge) => {
+      if (merge.r0 === merge.r1 && merge.c0 === merge.c1) return false;
+      for (;;) {
+        let low = 0;
+        for (let high = open.length; low < high;) {
+          const mid = (low + high) >> 1;
+          if (open[mid]!.c0 <= merge.c1) low = mid + 1;
+          else high = mid;
+        }
+        const nearest = open[low - 1];
+        if (!nearest || nearest.c1 < merge.c0) {
+          open.splice(low, 0, merge);
+          return true;
+        }
+        if (nearest.r1 >= merge.r0) return false;
+        open.splice(low - 1, 1);
+      }
+    });
+}
+
 /** The cells inside `range`, row by row. */
 export function cellsIn(
   sheet: Sheet,

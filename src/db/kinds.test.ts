@@ -6,7 +6,7 @@ describe('kindFromFile', () => {
   const byKind: [Kind, string][] = [
     ['note', 'md markdown txt'],
     ['doc', 'docx doc odt rtf'],
-    ['sheet', 'xlsx xls csv tsv ods'],
+    ['sheet', 'xlsx xlsm xlsb xls csv tsv ods'],
     ['pdf', 'pdf'],
     ['image', 'png jpg jpeg webp gif bmp svg avif heic heif tif tiff ico'],
     ['file', 'zip mp3 exe'],

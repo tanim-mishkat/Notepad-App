@@ -168,8 +168,8 @@ function evaluate({ grids }: Model) {
     try {
       let total = operand(s, terms[0]!);
       for (const term of terms.slice(1)) {
-        const next = operand(s, term);
-        total = number(total) + number(next);
+        // As a spreadsheet does: the left side must be a number before the right is looked at.
+        total = number(total) + number(operand(s, term));
       }
       return total;
     } catch (thrown) {

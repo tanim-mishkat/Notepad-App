@@ -26,7 +26,7 @@ const IMAGE_CONVERTERS: Converter[] = IMAGE_SOURCES.flatMap((from) =>
   })),
 );
 
-const SHEET_SOURCES = ['xlsx', 'xls', 'ods', 'csv', 'tsv'];
+const SHEET_SOURCES = ['xlsx', 'xlsm', 'xlsb', 'xls', 'ods', 'csv', 'tsv'];
 /** In menu order. */
 const SHEET_TARGETS = [
   'pdf',

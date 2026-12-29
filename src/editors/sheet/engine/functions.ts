@@ -1,4 +1,5 @@
-import { dateParts, formatNumber, generalNumber, parseNumber, serialOf } from './format';
+import { dateParts, LOCALE, numberText, serialOf, textGeneral, textValue } from './format';
+import { formatNumberCode, formatTextCode, roundDigits } from './numfmt';
 import type { Node } from './parse';
 import type { Range } from './types';
 
@@ -13,8 +14,35 @@ export class CellError {
   }
 }
 
+/** What a cell shows whose result depends on where its reader is. No formula can catch it. */
+export const UNKNOWN = '#LOCALE!';
+
+/** Thrown where the answer depends on the reader's locale: guessing would give a wrong one. */
+export class CannotEvaluate {}
+
 export interface Area extends Range {
   sheet: number;
+}
+
+/** A cell that holds something, at its place inside an area. */
+export interface Held {
+  row: number;
+  col: number;
+  value: Value | CellError;
+}
+
+/** The cells of an area, and what was worked out about them, for one recalculation. */
+export interface View {
+  cells: Held[];
+  memo: Map<string, unknown>;
+}
+
+/** Sum and count of the numbers from the top of a column area down. */
+export interface Running {
+  /** Snapped to zero step by step, as `SUM` is. */
+  sum: number;
+  plain: number;
+  count: number;
 }
 
 /** What the evaluator gives a function. */
@@ -30,6 +58,10 @@ export interface Context {
   at(area: Area, row: number, col: number): Value;
   /** The size of an area, leaving out what lies past the last cell of its sheet. */
   used(area: Area): { rows: number; cols: number };
+  /** `each` as a list, remembered. */
+  view(area: Area): View;
+  /** For a tall area of one column: a total that the next, taller one carries on from. */
+  running(area: Area): Running | undefined;
 }
 
 interface Fn {
@@ -46,18 +78,22 @@ const fail = (code: string): never => {
 };
 const invalid = () => fail('#VALUE!');
 const notFound = () => fail('#N/A');
+const cannot = (): never => {
+  throw new CannotEvaluate();
+};
 
-export function toNumber(value: Value): number {
+export function toNumber(value: Value, date1904 = false): number {
   if (typeof value === 'number') return value;
-  if (typeof value === 'string') return parseNumber(value) ?? invalid();
-  return value ? 1 : 0;
+  if (typeof value !== 'string') return value ? 1 : 0;
+  const number = textValue(value, date1904);
+  return number === LOCALE ? cannot() : (number ?? invalid());
 }
 
 export const toText = (value: Value): string =>
   value === null
     ? ''
     : typeof value === 'number'
-      ? generalNumber(value)
+      ? numberText(value)
       : typeof value === 'boolean'
         ? String(value).toUpperCase()
         : value;
@@ -80,6 +116,26 @@ function compareNumbers(a: number, b: number): number {
   return round15(a) === round15(b) ? 0 : difference;
 }
 
+/** The same order on every device: a fixed locale, ignoring case. */
+const collator = new Intl.Collator('en', { sensitivity: 'accent' });
+/** As Windows sorts words: hyphens and apostrophes only settle ties. */
+const unmarked = (text: string) => text.replace(/['-]/g, '');
+
+/** `ß` and `ss` are one in Excel. */
+const folded = (text: string) => text.toLowerCase().replaceAll('ß', 'ss');
+
+function compareText(a: string, b: string): number {
+  const [x, y] = [folded(a), folded(b)];
+  if (x === y) return 0;
+  return (
+    collator.compare(unmarked(x), unmarked(y)) ||
+    // Alike but for hyphens and apostrophes: the one with more of them comes after.
+    x.length - y.length ||
+    collator.compare(x, y) ||
+    (x < y ? -1 : 1)
+  );
+}
+
 const rank = (value: Value) => (typeof value === 'number' ? 0 : typeof value === 'string' ? 1 : 2);
 
 /** Numbers come before text and text before booleans; an empty cell takes the other's kind. */
@@ -91,13 +147,19 @@ export function compare(a: Value, b: Value): number {
   if (rank(a) !== rank(b)) return rank(a) - rank(b);
   if (typeof a === 'number') return compareNumbers(a, b as number);
   if (typeof a === 'boolean') return Number(a) - Number(b);
-  const [x, y] = [a.toUpperCase(), (b as string).toUpperCase()];
-  return x === y ? 0 : x < y ? -1 : 1;
+  return compareText(a, b as string);
 }
 
 export function power(base: number, exponent: number): number {
   if (base === 0 && exponent === 0) fail('#NUM!');
   if (base === 0 && exponent < 0) fail('#DIV/0!');
+  // An odd root of a negative number: (-8)^(1/3) is -2.
+  if (base < 0 && !Number.isInteger(exponent)) {
+    const root = Math.round(1 / exponent);
+    if (root % 2 && Math.abs(1 / exponent - root) < 1e-12) return -(Math.abs(base) ** exponent);
+  }
+  // A small base whose power vanishes is divided by.
+  if (exponent < 0 && base ** -exponent === 0) fail('#DIV/0!');
   return checkNumber(base ** exponent);
 }
 
@@ -107,8 +169,10 @@ export function wildcard(pattern: string): (text: string) => boolean {
   const chars = [...pattern.toUpperCase()];
   for (let i = 0; i < chars.length; i++) {
     const char = chars[i]!;
-    if (char === '~' && '*?~'.includes(chars[i + 1] ?? ' ')) parts.push({ char: chars[++i]! });
-    else parts.push({ char, any: char === '*', one: char === '?' });
+    // `~` makes the next character stand for itself; at the very end it is nothing.
+    if (char === '~') {
+      if (i + 1 < chars.length) parts.push({ char: chars[++i]! });
+    } else parts.push({ char, any: char === '*', one: char === '?' });
   }
   return (text) => {
     const value = [...text.toUpperCase()];
@@ -134,40 +198,87 @@ export function wildcard(pattern: string): (text: string) => boolean {
   };
 }
 
-/** The number a cell holds, or that its text stands for. */
-const numberIn = (value: Value | CellError) =>
-  typeof value === 'number' ? value : typeof value === 'string' ? parseNumber(value) : undefined;
+/** The number a cell holds, or that its text stands for wherever it is read. */
+function numberIn(value: Value | CellError, date1904: boolean): number | undefined {
+  if (typeof value === 'number') return value;
+  if (typeof value !== 'string') return;
+  const number = textValue(value, date1904);
+  return number === LOCALE ? undefined : number;
+}
+
+/** One key for all cells that a criterion without comparison or wildcard finds equal. */
+function criteriaKey(value: Value | CellError, date1904: boolean): string | undefined {
+  if (value instanceof CellError) return `e${value.code}`;
+  if (value === null) return;
+  if (typeof value === 'boolean') return `b${value}`;
+  const number = numberIn(value, date1904);
+  return number === undefined ? `s${String(value).toUpperCase()}` : `n${round15(number)}`;
+}
+
+interface Criterion {
+  test(value: Value | CellError): boolean;
+  /** Set when `test` is exactly "has this key". */
+  key?: string;
+}
+
+const ERROR_CODE = /^#(NULL!|DIV\/0!|VALUE!|REF!|NAME\?|NUM!|N\/A)$/i;
 
 /** A `COUNTIF` criterion such as `>=5`, `<>` or `ab*`. */
-function criterion(wanted: Value): (value: Value | CellError) => boolean {
-  if (typeof wanted !== 'string') {
-    const target = wanted ?? 0;
-    if (typeof target !== 'number') return (value) => value === target;
-    return (value) => {
-      const n = numberIn(value);
-      return n !== undefined && compareNumbers(n, target) === 0;
-    };
-  }
+function criterion(wanted: Value | CellError, date1904: boolean): Criterion {
+  const keyed = (key: string): Criterion => ({
+    key,
+    test: (value) => criteriaKey(value, date1904) === key,
+  });
+  if (wanted instanceof CellError) return keyed(`e${wanted.code}`);
+  if (typeof wanted !== 'string') return keyed(criteriaKey(wanted ?? 0, date1904)!);
+
   const [, op = '', operand = ''] = /^(<=|>=|<>|=|<|>)?(.*)$/s.exec(wanted)!;
-  const number = parseNumber(operand);
+  const parsed = textValue(operand, date1904);
+  if (parsed === LOCALE) return cannot();
   const word = operand.toUpperCase();
   const boolean = word === 'TRUE' ? true : word === 'FALSE' ? false : undefined;
-  const matches = wildcard(operand);
-  const equal = (value: Value | CellError) => {
-    if (operand === '') return value === null || (!op && value === '');
-    if (value instanceof CellError || value === null) return false;
-    if (number !== undefined) return numberIn(value) === number;
-    if (boolean !== undefined) return value === boolean;
-    return typeof value === 'string' && matches(value);
-  };
-  if (op === '' || op === '=') return equal;
-  if (op === '<>') return (value) => !equal(value);
-  return (value) => {
-    let order: number;
-    if (number !== undefined && typeof value === 'number') order = compareNumbers(value, number);
-    else if (number === undefined && typeof value === 'string') order = compare(value, operand);
-    else return false;
-    return op === '<' ? order < 0 : op === '>' ? order > 0 : op === '<=' ? order <= 0 : order >= 0;
+  const error = ERROR_CODE.test(operand) ? word : undefined;
+
+  if (op === '' || op === '=') {
+    if (operand === '') return { test: (value) => value === null || (!op && value === '') };
+    if (error) return keyed(`e${error}`);
+    if (parsed !== undefined) return keyed(`n${round15(parsed)}`);
+    if (boolean !== undefined) return keyed(`b${boolean}`);
+    // Without a wildcard, `~` is an ordinary character.
+    if (!/[*?]/.test(operand) && !operand.endsWith('~')) return keyed(`s${word}`);
+    const matches = wildcard(operand);
+    return { test: (value) => typeof value === 'string' && matches(value) };
+  }
+  if (op === '<>') {
+    // Only a number is equal to a number here, never a text that reads like it.
+    if (parsed !== undefined) {
+      return {
+        test: (value) => !(typeof value === 'number' && compareNumbers(value, parsed) === 0),
+      };
+    }
+    const equal = criterion(`=${operand}`, date1904);
+    return { test: (value) => !equal.test(value) };
+  }
+  return {
+    test(value) {
+      let order: number;
+      if (operand === '' || error) return false;
+      if (parsed !== undefined) {
+        if (typeof value !== 'number') return false;
+        order = compareNumbers(value, parsed);
+      } else if (boolean !== undefined) {
+        if (typeof value !== 'boolean') return false;
+        order = Number(value) - Number(boolean);
+      } else if (typeof value === 'string') order = compareText(value, operand);
+      else return false;
+      return op === '<'
+        ? order < 0
+        : op === '>'
+          ? order > 0
+          : op === '<='
+            ? order <= 0
+            : order >= 0;
+    },
   };
 }
 
@@ -182,7 +293,7 @@ function attempt(context: Context, node: Node): Value | CellError {
 }
 
 const area = (context: Context, node: Node): Area => context.ref(node) ?? invalid();
-const number = (context: Context, node: Node) => toNumber(context.value(node));
+const number = (context: Context, node: Node) => toNumber(context.value(node), context.date1904);
 const text = (context: Context, node: Node) => toText(context.value(node));
 const optional = (context: Context, node: Node | undefined, fallback: number) =>
   node ? number(context, node) : fallback;
@@ -203,17 +314,35 @@ function numbers(context: Context, args: Node[]): number[] {
   return list;
 }
 
-const sum = (list: number[]) => list.reduce((total, n) => total + n, 0);
-const average = (list: number[]) => (list.length ? sum(list) / list.length : fail('#DIV/0!'));
+/** Each step of a total snaps to zero as a single `+` does, as in Excel. */
+export function addUp(total: number, n: number): number {
+  const sum = total + n;
+  return Math.abs(sum) < 1e-15 * Math.max(Math.abs(total), Math.abs(n)) ? 0 : sum;
+}
+
+/** `SUM` snaps what cancels out to zero; `SUMIF` and `AVERAGE` do not, as in Excel. */
+const sum = (list: number[]) => list.reduce(addUp, 0);
+const plainSum = (list: number[]) => list.reduce((total, n) => total + n, 0);
+const average = (list: number[]) => (list.length ? plainSum(list) / list.length : fail('#DIV/0!'));
 const extreme = (list: number[], pick: (a: number, b: number) => number) =>
   list.length ? list.reduce((a, b) => pick(a, b)) : 0;
+
+/** The running total for `SUM(A$1:A9)` and the like, when that is the only argument. */
+function runningOf(context: Context, args: Node[]): Running | undefined {
+  if (args.length !== 1) return;
+  const ref = context.ref(args[0]!);
+  return ref && context.running(ref);
+}
 
 function logicals(context: Context, args: Node[]): boolean[] {
   const list: boolean[] = [];
   for (const arg of args) {
     const ref = context.ref(arg);
-    if (!ref) list.push(toBoolean(context.value(arg)));
-    else {
+    if (!ref) {
+      const value = context.value(arg);
+      // A text that is neither TRUE nor FALSE is passed over.
+      if (typeof value !== 'string' || /^(true|false)$/i.test(value)) list.push(toBoolean(value));
+    } else {
       context.each(ref, (value) => {
         if (value instanceof CellError) throw value;
         if (typeof value !== 'string' && value !== null) list.push(!!value);
@@ -226,38 +355,75 @@ function logicals(context: Context, args: Node[]): boolean[] {
 function count(context: Context, args: Node[], all: boolean): number {
   let found = 0;
   for (const arg of args) {
-    const ref = context.ref(arg);
+    // A left out argument counts.
+    if (arg.type === 'empty') {
+      found++;
+      continue;
+    }
+    let ref: Area | undefined;
+    try {
+      ref = context.ref(arg);
+    } catch (error) {
+      if (!(error instanceof CellError)) throw error;
+      if (all) found++;
+      continue;
+    }
     if (ref) {
       context.each(ref, (value) => {
         if (all || typeof value === 'number') found++;
       });
       continue;
     }
-    if (arg.type === 'empty') continue;
     const value = attempt(context, arg);
-    if (all || (!(value instanceof CellError) && parseNumber(String(value)) !== undefined)) found++;
-    else if (typeof value === 'boolean') found++;
+    if (all) found++;
+    else if (typeof value === 'number' || typeof value === 'boolean') found++;
+    else if (typeof value === 'string') {
+      const parsed = textValue(value, context.date1904);
+      if (parsed === LOCALE) cannot();
+      if (parsed !== undefined) found++;
+    }
   }
   return found;
 }
 
+/** The cells of a view by criteria key. */
+function byKey(view: View, date1904: boolean): Map<string, Held[]> {
+  let index = view.memo.get('criteria') as Map<string, Held[]> | undefined;
+  if (!index) {
+    index = new Map();
+    for (const held of view.cells) {
+      const key = criteriaKey(held.value, date1904)!;
+      const list = index.get(key);
+      if (list) list.push(held);
+      else index.set(key, [held]);
+    }
+    view.memo.set('criteria', index);
+  }
+  return index;
+}
+
+/** The cells of `range` that a criterion with a key finds, row by row. */
+const found = (context: Context, range: Area, key: string): Held[] =>
+  byKey(context.view(range), context.date1904).get(key) ?? [];
+
+const criterionOf = (context: Context, node: Node) =>
+  criterion(attempt(context, node), context.date1904);
+
 function countIf(context: Context, args: Node[]): number {
   const range = area(context, args[0]!);
-  const matches = criterion(context.value(args[1]!));
-  let found = 0;
-  let filled = 0;
-  context.each(range, (value) => {
-    filled++;
-    if (matches(value)) found++;
-  });
+  const { test, key } = criterionOf(context, args[1]!);
+  if (key !== undefined) return found(context, range, key).length;
+  let matched = 0;
+  const { cells } = context.view(range);
+  for (const { value } of cells) if (test(value)) matched++;
   const size = (range.r1 - range.r0 + 1) * (range.c1 - range.c0 + 1);
-  return matches(null) ? found + size - filled : found;
+  return test(null) ? matched + size - cells.length : matched;
 }
 
 /** The numbers that `SUMIF` and `AVERAGEIF` work on. */
 function numbersIf(context: Context, args: Node[]): number[] {
   const range = area(context, args[0]!);
-  const matches = criterion(context.value(args[1]!));
+  const { test, key } = criterionOf(context, args[1]!);
   const from = args[2] ? area(context, args[2]) : range;
   // The summed cells take their shape from the tested ones.
   const summed = {
@@ -266,47 +432,132 @@ function numbersIf(context: Context, args: Node[]): number[] {
     c1: from.c0 + range.c1 - range.c0,
   };
   const list: number[] = [];
+  const add = (value: Value | CellError) => {
+    if (value instanceof CellError) throw value;
+    if (typeof value === 'number') list.push(value);
+  };
+  if (key !== undefined) {
+    for (const { row, col } of found(context, range, key)) {
+      add(quiet(context, summed, row - range.r0, col - range.c0));
+    }
+    return list;
+  }
   context.each(summed, (value, row, col) => {
     if (typeof value !== 'number' && !(value instanceof CellError)) return;
-    let tested: Value | CellError;
-    try {
-      tested = context.at(range, row - summed.r0, col - summed.c0);
-    } catch (error) {
-      if (!(error instanceof CellError)) throw error;
-      tested = error;
-    }
-    if (!matches(tested)) return;
-    if (value instanceof CellError) throw value;
-    list.push(value);
+    if (test(quiet(context, range, row - summed.r0, col - summed.c0))) add(value);
   });
   return list;
 }
 
-/** The position of `wanted` among `length` values: exact (0), or in sorted ones (1, -1). */
-function search(wanted: Value, length: number, at: (i: number) => Value, mode: number): number {
-  if (wanted === null) return notFound();
-  const matches = typeof wanted === 'string' && /[*?~]/.test(wanted) ? wildcard(wanted) : undefined;
-  let best = -1;
-  for (let i = 0; i < length; i++) {
-    const value = at(i);
-    if (value === null || rank(value) !== rank(wanted)) continue;
-    if (mode === 0) {
-      if (matches ? matches(value as string) : compare(value, wanted) === 0) return i;
-    } else if (compare(value, wanted) * mode <= 0) best = i;
-    else break;
-  }
-  return best >= 0 ? best : notFound();
-}
-
-/** A looked-at cell that holds an error matches nothing. */
-const quietly = (context: Context, range: Area, row: number, col: number): Value => {
+/** A cell's value or error, at an offset into an area. */
+function quiet(context: Context, range: Area, row: number, col: number): Value | CellError {
   try {
     return context.at(range, row, col);
   } catch (error) {
-    if (error instanceof CellError) return null;
+    if (error instanceof CellError) return error;
     throw error;
   }
-};
+}
+
+/** The values of one type in a row or column, with their places in it, in order. */
+interface Line {
+  places: number[];
+  values: Value[];
+  /** The first place of each value, built when first looked up. */
+  first?: Map<Value, number>;
+}
+
+const lookupKey = (value: Value) =>
+  typeof value === 'number'
+    ? round15(value)
+    : typeof value === 'string'
+      ? value.toLowerCase()
+      : value;
+
+function lineOf(context: Context, vector: Area, type: string): Line {
+  const view = context.view(vector);
+  let line = view.memo.get(type) as Line | undefined;
+  if (!line) {
+    line = { places: [], values: [] };
+    const across = vector.r0 === vector.r1;
+    for (const { row, col, value } of view.cells) {
+      if (typeof value !== type) continue;
+      line.places.push(across ? col - vector.c0 : row - vector.r0);
+      line.values.push(value as Value);
+    }
+    view.memo.set(type, line);
+  }
+  return line;
+}
+
+/** The index of the first entry at or after `place`. */
+function from(places: number[], place: number): number {
+  let low = 0;
+  for (let high = places.length; low < high;) {
+    const mid = (low + high) >> 1;
+    if (places[mid]! < place) low = mid + 1;
+    else high = mid;
+  }
+  return low;
+}
+
+/**
+ * The place of `wanted` in a row or column: exact (`mode` 0), or as Excel finds it in sorted
+ * ones, whether or not they are sorted: a binary search for 1 and a walk for -1.
+ */
+function search(context: Context, wanted: Value, vector: Area, mode: number): number {
+  // An empty value is looked for as 0.
+  wanted ??= 0;
+  const line = lineOf(context, vector, typeof wanted);
+  const { places, values } = line;
+  if (mode === 0) {
+    if (typeof wanted === 'string' && /[*?~]/.test(wanted)) {
+      const matches = wildcard(wanted);
+      const at = values.findIndex((value) => matches(value as string));
+      return at < 0 ? notFound() : places[at]!;
+    }
+    if (!line.first) {
+      line.first = new Map();
+      for (let i = values.length - 1; i >= 0; i--) {
+        line.first.set(lookupKey(values[i]!), places[i]!);
+      }
+    }
+    return line.first.get(lookupKey(wanted)) ?? notFound();
+  }
+  if (mode < 0) {
+    let best: number | undefined;
+    for (let i = 0; i < values.length; i++) {
+      const order = compare(values[i]!, wanted);
+      if (order < 0) break;
+      best = places[i];
+      if (order === 0) break;
+    }
+    return best ?? notFound();
+  }
+  let low = 0;
+  let high = vector.r0 === vector.r1 ? vector.c1 - vector.c0 : vector.r1 - vector.r0;
+  let best: number | undefined;
+  while (low <= high) {
+    const mid = Math.floor((low + high) / 2);
+    // Cells of another kind are stepped over.
+    let i = from(places, mid);
+    if (i === places.length || places[i]! > high) {
+      high = mid - 1;
+      continue;
+    }
+    const order = compare(values[i]!, wanted);
+    if (order === 0) {
+      // The last of a run of equal values.
+      while (places[i + 1] === places[i]! + 1 && compare(values[i + 1]!, wanted) === 0) i++;
+      return places[i]!;
+    }
+    if (order < 0) {
+      best = places[i];
+      low = places[i]! + 1;
+    } else high = mid - 1;
+  }
+  return best ?? notFound();
+}
 
 function lookup(context: Context, args: Node[], across: boolean): Value {
   const wanted = context.value(args[0]!);
@@ -316,29 +567,24 @@ function lookup(context: Context, args: Node[], across: boolean): Value {
   const width = across ? table.r1 - table.r0 + 1 : table.c1 - table.c0 + 1;
   if (index < 1) invalid();
   if (index > width) fail('#REF!');
-  const used = context.used(table);
-  const found = search(
-    wanted,
-    across ? used.cols : used.rows,
-    (i) => quietly(context, table, across ? 0 : i, across ? i : 0),
-    approximate ? 1 : 0,
-  );
-  return context.at(table, across ? index - 1 : found, across ? found : index - 1);
+  const vector = across ? { ...table, r1: table.r0 } : { ...table, c1: table.c0 };
+  const at = search(context, wanted, vector, approximate ? 1 : 0);
+  return context.at(table, across ? index - 1 : at, across ? at : index - 1);
 }
 
-function roundTo(value: number, digits: number, round: (n: number) => number): number {
+/** `mode` as in `roundDigits`. */
+function roundTo(value: number, digits: number, mode: -1 | 0 | 1): number {
   const places = Math.trunc(digits);
-  const factor = 10 ** Math.abs(places);
-  const scaled = places >= 0 ? value * factor : value / factor;
-  if (!Number.isFinite(scaled)) return value;
-  const whole = Math.sign(scaled) * round(round15(Math.abs(scaled)));
-  return places >= 0 ? whole / factor : whole * factor;
+  // Past what a number can hold, there is nothing left to round off.
+  if (places > 400) return value;
+  const rounded = Number(`${roundDigits(value, Math.max(places, -400), mode)}e${-places}`);
+  return checkNumber(value < 0 ? -rounded : rounded) || 0;
 }
 
-const rounding = (round: (n: number) => number): Fn => ({
+const rounding = (mode: -1 | 0 | 1): Fn => ({
   min: 2,
   max: 2,
-  run: (context, [a, b]) => roundTo(number(context, a!), number(context, b!), round),
+  run: (context, [a, b]) => roundTo(number(context, a!), number(context, b!), mode),
 });
 
 const math = (run: (n: number) => number): Fn => ({
@@ -388,15 +634,59 @@ const aggregate = (run: (list: number[]) => number): Fn => ({
   run: (context, args) => checkNumber(run(numbers(context, args))),
 });
 
+const total = (of: (running: Running) => number, run: (list: number[]) => number): Fn => ({
+  min: 1,
+  max: 255,
+  ranges: every,
+  run(context, args) {
+    const running = runningOf(context, args);
+    return checkNumber(running ? of(running) : run(numbers(context, args)));
+  },
+});
+
+/**
+ * As Excel counts, in UTF-16 units. Half of a character shows there as `\ufffd`, which is what it
+ * is here: it could not be saved.
+ */
+const length = (context: Context, node: Node | undefined, fallback: number) =>
+  Math.floor(optional(context, node, fallback));
+
+/** Letter by letter, as spreadsheets change case: `ß` has no capital that is one letter. */
+const upper = (source: string) =>
+  Array.from(source, (char) => {
+    const next = char.toUpperCase();
+    return next.length === char.length ? next : char;
+  }).join('');
+const lower = (source: string) => {
+  // Whole, so that a sigma at the end of a word takes its final form.
+  const all = source.toLowerCase();
+  if (all.length === source.length) return all;
+  return Array.from(source, (char) =>
+    String.fromCodePoint(char.toLowerCase().codePointAt(0)!),
+  ).join('');
+};
+
 /** A text a formula builds cannot outgrow a cell. */
 const fits = (result: string) => (result.length <= 32_767 ? result : invalid());
 
 export const FUNCTIONS: Record<string, Fn> = {
-  SUM: aggregate(sum),
-  AVERAGE: aggregate(average),
+  SUM: total((running) => running.sum, sum),
+  AVERAGE: total(({ plain, count }) => (count ? plain / count : fail('#DIV/0!')), average),
   MIN: aggregate((list) => extreme(list, Math.min)),
   MAX: aggregate((list) => extreme(list, Math.max)),
-  PRODUCT: aggregate((list) => (list.length ? list.reduce((a, b) => a * b) : 0)),
+  PRODUCT: {
+    min: 1,
+    max: 255,
+    ranges: every,
+    run(context, args) {
+      // Left out arguments are not factors.
+      const list = numbers(
+        context,
+        args.filter((arg) => arg.type !== 'empty'),
+      );
+      return checkNumber(list.length ? list.reduce((a, b) => a * b) : 0);
+    },
+  },
   COUNT: { min: 1, max: 255, ranges: every, run: (c, args) => count(c, args, false) },
   COUNTA: { min: 1, max: 255, ranges: every, run: (c, args) => count(c, args, true) },
   COUNTBLANK: {
@@ -442,9 +732,9 @@ export const FUNCTIONS: Record<string, Fn> = {
   AND: { min: 1, max: 255, ranges: every, run: (c, args) => logicals(c, args).every(Boolean) },
   OR: { min: 1, max: 255, ranges: every, run: (c, args) => logicals(c, args).some(Boolean) },
   NOT: { min: 1, max: 1, run: (context, [a]) => !toBoolean(context.value(a!)) },
-  ROUND: rounding(Math.round),
-  ROUNDUP: rounding(Math.ceil),
-  ROUNDDOWN: rounding(Math.floor),
+  ROUND: rounding(0),
+  ROUNDUP: rounding(1),
+  ROUNDDOWN: rounding(-1),
   INT: math((n) => Math.floor(round15(n))),
   ABS: math(Math.abs),
   SQRT: math(Math.sqrt),
@@ -460,10 +750,16 @@ export const FUNCTIONS: Record<string, Fn> = {
       const n = number(context, a!);
       const by = number(context, b!);
       if (by === 0) fail('#DIV/0!');
-      return checkNumber(n - by * Math.floor(n / by));
+      // Excel gives up where the quotient has too many digits to leave a remainder.
+      if (Math.abs(n / by) >= 2 ** 40) fail('#NUM!');
+      // The exact remainder, with the divisor's sign.
+      const rest = n % by;
+      if (!rest || rest < 0 === by < 0) return rest;
+      // Where adding the divisor rounds to the divisor itself, Excel says 0.
+      return rest + by === by ? 0 : rest + by;
     },
   },
-  SUMIF: { min: 2, max: 3, ranges: (i) => i !== 1, run: (c, args) => sum(numbersIf(c, args)) },
+  SUMIF: { min: 2, max: 3, ranges: (i) => i !== 1, run: (c, args) => plainSum(numbersIf(c, args)) },
   AVERAGEIF: {
     min: 2,
     max: 3,
@@ -476,27 +772,31 @@ export const FUNCTIONS: Record<string, Fn> = {
     max: 255,
     ranges: every,
     run(context, args) {
-      const factors = args.map((arg) => context.ref(arg) ?? number(context, arg));
-      const shape = (factor: Area | number) =>
-        typeof factor === 'number'
-          ? '1x1'
-          : `${factor.r1 - factor.r0 + 1}x${factor.c1 - factor.c0 + 1}`;
+      const factors = args.map((arg) => context.ref(arg) ?? context.value(arg));
+      const isArea = (factor: Area | Value): factor is Area =>
+        factor !== null && typeof factor === 'object';
+      const shape = (factor: Area | Value) =>
+        isArea(factor) ? `${factor.r1 - factor.r0 + 1}x${factor.c1 - factor.c0 + 1}` : '1x1';
       if (factors.some((factor) => shape(factor) !== shape(factors[0]!))) invalid();
-      const sizes = factors.map((f) =>
-        typeof f === 'number' ? { rows: 1, cols: 1 } : context.used(f),
-      );
-      const rows = Math.max(...sizes.map((size) => size.rows));
-      const cols = Math.max(...sizes.map((size) => size.cols));
+      const factor = (value: Value) => (typeof value === 'number' ? value : 0);
+      // Only cells that exist are looked at: a product with an empty one is 0.
+      let smallest: { range: Area; cells: View['cells'] } | undefined;
+      for (const range of factors.filter(isArea)) {
+        const { cells } = context.view(range);
+        for (const { value } of cells) if (value instanceof CellError) throw value;
+        if (!smallest || cells.length < smallest.cells.length) smallest = { range, cells };
+      }
+      // Offsets into the areas, from the one with the fewest cells.
+      const places = smallest
+        ? smallest.cells.map(({ row, col }) => [row - smallest.range.r0, col - smallest.range.c0])
+        : [[0, 0]];
       let total = 0;
-      for (let row = 0; row < rows; row++) {
-        for (let col = 0; col < cols; col++) {
-          let product = 1;
-          for (const factor of factors) {
-            const value = typeof factor === 'number' ? factor : context.at(factor, row, col);
-            product *= typeof value === 'number' ? value : 0;
-          }
-          total += product;
+      for (const [row, col] of places) {
+        let product = 1;
+        for (const each of factors) {
+          product *= factor(isArea(each) ? context.at(each, row!, col!) : each);
         }
+        total += product;
       }
       return checkNumber(total);
     },
@@ -513,8 +813,9 @@ export const FUNCTIONS: Record<string, Fn> = {
       const width = range.c1 - range.c0 + 1;
       let row = Math.floor(number(context, first!));
       let col = Math.floor(optional(context, second, 0));
-      // With one row, a lone position counts along it.
+      // With one row, a lone position counts along it; a table needs both.
       if (!second && height === 1) [row, col] = [1, row];
+      else if (!second && width > 1) fail('#REF!');
       if (row < 0 || col < 0) invalid();
       if (row > height || col > width) fail('#REF!');
       return {
@@ -533,18 +834,9 @@ export const FUNCTIONS: Record<string, Fn> = {
     run(context, [a, b, c]) {
       const wanted = context.value(a!);
       const range = area(context, b!);
-      const across = range.r0 === range.r1;
-      if (!across && range.c0 !== range.c1) notFound();
-      const used = context.used(range);
+      if (range.r0 !== range.r1 && range.c0 !== range.c1) notFound();
       const mode = Math.sign(optional(context, c, 1));
-      return (
-        search(
-          wanted,
-          across ? used.cols : used.rows,
-          (i) => quietly(context, range, across ? 0 : i, across ? i : 0),
-          mode,
-        ) + 1
-      );
+      return search(context, wanted, range, mode) + 1;
     },
   },
   CONCATENATE: {
@@ -589,13 +881,15 @@ export const FUNCTIONS: Record<string, Fn> = {
       for (const arg of rest) {
         const ref = context.ref(arg);
         if (!ref) add(text(context, arg));
-        else if (skipEmpty) {
+        else if (skipEmpty || !delimiter) {
           context.each(ref, (value) => {
             if (value instanceof CellError) throw value;
             add(toText(value));
           });
         } else {
           const { rows, cols } = context.used(ref);
+          // As many delimiters as cells cannot fit, so that there is no need to walk them.
+          if (rows * cols > 32_768) invalid();
           for (let row = 0; row < rows; row++) {
             for (let col = 0; col < cols; col++) add(toText(context.at(ref, row, col)));
           }
@@ -608,42 +902,58 @@ export const FUNCTIONS: Record<string, Fn> = {
     min: 1,
     max: 2,
     run(context, [a, b]) {
-      const length = optional(context, b, 1);
-      return length < 0 ? invalid() : text(context, a!).slice(0, Math.floor(length));
+      const source = text(context, a!);
+      const size = length(context, b, 1);
+      // These two keep a surrogate pair together, as Excel does; `MID` counts UTF-16 units.
+      return size < 0 ? invalid() : Array.from(source).slice(0, size).join('');
     },
   },
   RIGHT: {
     min: 1,
     max: 2,
     run(context, [a, b]) {
-      const length = Math.floor(optional(context, b, 1));
       const source = text(context, a!);
-      return length < 0 ? invalid() : source.slice(Math.max(source.length - length, 0));
+      const size = length(context, b, 1);
+      if (size < 0) return invalid();
+      const characters = Array.from(source);
+      return characters.slice(Math.max(characters.length - size, 0)).join('');
     },
   },
   MID: {
     min: 3,
     max: 3,
     run(context, [a, b, c]) {
-      const start = Math.floor(number(context, b!));
-      const length = Math.floor(number(context, c!));
-      if (start < 1 || length < 0) invalid();
-      return text(context, a!).slice(start - 1, start - 1 + length);
+      const source = text(context, a!);
+      const start = length(context, b, 1);
+      const size = length(context, c, 0);
+      if (start < 1 || start >= 2 ** 31 || size < 0) invalid();
+      // Half a pair is never put into a file.
+      return source.slice(start - 1, start - 1 + size).replace(/\p{Surrogate}/gu, '\ufffd');
     },
   },
   LEN: textual((s) => s.length),
   TRIM: textual((s) => s.replace(/ +/g, ' ').replace(/^ | $/g, '')),
-  UPPER: textual((s) => s.toUpperCase()),
-  LOWER: textual((s) => s.toLowerCase()),
+  UPPER: textual(upper),
+  LOWER: textual(lower),
   TEXT: {
     min: 2,
     max: 2,
     run(context, [a, b]) {
       const value = context.value(a!);
       const format = text(context, b!);
-      const n = typeof value === 'string' ? parseNumber(value) : toNumber(value);
-      if (n === undefined) return value;
-      return fits(formatNumber(format, n, context.date1904) ?? invalid());
+      // A boolean takes a format's part for text.
+      if (typeof value === 'boolean') return fits(formatTextCode(format, toText(value)));
+      let n: number;
+      if (typeof value === 'string') {
+        const parsed = textValue(value, context.date1904);
+        if (parsed === LOCALE) return cannot();
+        if (parsed === undefined) return fits(formatTextCode(format, value));
+        n = parsed;
+      } else n = value ?? 0;
+      const shown = /^general$/i.test(format)
+        ? textGeneral(n)
+        : formatNumberCode(format, n, context.date1904, textGeneral);
+      return fits(shown ?? invalid());
     },
   },
   VALUE: {
@@ -651,7 +961,7 @@ export const FUNCTIONS: Record<string, Fn> = {
     max: 1,
     run(context, [a]) {
       const value = context.value(a!);
-      return typeof value === 'boolean' ? invalid() : toNumber(value);
+      return typeof value === 'boolean' ? invalid() : toNumber(value, context.date1904);
     },
   },
   TODAY: { min: 0, max: 0, volatile: true, run: (context) => now(context, false) },
@@ -660,15 +970,18 @@ export const FUNCTIONS: Record<string, Fn> = {
     min: 3,
     max: 3,
     run(context, args) {
-      const [year, month, day] = args.map((arg) => Math.floor(number(context, arg))) as [
-        number,
-        number,
-        number,
-      ];
-      const full = year >= 0 && year < 1900 ? year + 1900 : year;
-      if (full < 0 || full > 9999) fail('#NUM!');
-      const serial = serialOf(full, month, day, context.date1904);
-      return serial >= 0 ? serial : fail('#NUM!');
+      const given = args.map((arg) => Math.floor(number(context, arg)));
+      const month = given[1]!;
+      let year = given[0]!;
+      let day = given[2]!;
+      if (year >= 0 && year < 1900) year += 1900;
+      if (year < 0 || year > 9999 || Math.abs(month) > 32_767) fail('#NUM!');
+      day = Math.max(Math.min(day, 32_767), -32_768);
+      // The first of the month, then days on from it: 1900 keeps its 29 February.
+      const first = serialOf(year, month, 1, context.date1904);
+      const serial = first + day - 1;
+      const before = first < serialOf(1900, 1, 1, context.date1904);
+      return !before && dateParts(serial, context.date1904) ? serial : fail('#NUM!');
     },
   },
   YEAR: datePart('y'),

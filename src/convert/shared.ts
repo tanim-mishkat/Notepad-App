@@ -186,3 +186,8 @@ export const textDirection = (text: string): 'ltr' | 'rtl' => {
   const letter = /\p{L}/u.exec(text)?.[0];
   return letter && RTL.test(letter) ? 'rtl' : 'ltr';
 };
+
+/** A file that could not be converted; the message can be shown as it is. */
+export class ConvertError extends Error {
+  override name = 'ConvertError';
+}

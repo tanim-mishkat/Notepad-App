@@ -38,4 +38,14 @@ describe('Word documents', () => {
     expect(pdf.startsWith('%PDF-')).toBe(true);
     expect(pdf).toContain('(Doc)');
   });
+
+  it('says in words that a damaged one cannot be read', async () => {
+    const whole = await (await document()).arrayBuffer();
+    for (const part of [whole.slice(0, whole.byteLength / 2), new TextEncoder().encode('no')]) {
+      await expect(convert(new File([part], 'Doc.docx'), 'md')).rejects.toMatchObject({
+        name: 'ConvertError',
+        message: expect.stringContaining('Could not read this Word document'),
+      });
+    }
+  });
 });

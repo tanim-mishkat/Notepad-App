@@ -40,6 +40,12 @@ export interface Sheet {
   cells: Cells;
   /** Pixels, by column. */
   colWidths?: Record<number, number>;
+  /** Pixels, by row. */
+  rowHeights?: Record<number, number>;
+  hiddenRows?: number[];
+  hiddenCols?: number[];
+  /** The lines and fields of a delimited file, blank ones at the end included. */
+  padded?: { rows: number; cols: number };
   merges?: Range[];
   frozenRows?: number;
   frozenCols?: number;
@@ -56,8 +62,14 @@ export const MAX_ROWS = 1_048_576;
 export const MAX_COLS = 16_384;
 /** Larger files are refused before they are read. */
 export const MAX_FILE_BYTES = 30 * 2 ** 20;
-/** Cells a workbook read from a file can hold. */
-export const MAX_CELLS = 500_000;
+/**
+ * Cells a workbook read from a file can hold. The largest need about 1 GB to read, so devices
+ * that do not say they have 8 GB get fewer.
+ */
+export const MAX_CELLS =
+  ((globalThis.navigator as { deviceMemory?: number } | undefined)?.deviceMemory ?? 0) >= 8
+    ? 500_000
+    : 200_000;
 
 export type WriteFormat = 'xlsx' | 'xls' | 'ods' | 'csv' | 'tsv' | 'json' | 'html';
 

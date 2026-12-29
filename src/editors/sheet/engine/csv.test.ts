@@ -91,7 +91,6 @@ describe('text that must survive', () => {
     '-abc',
     '@user',
     "'quoted",
-    '2026-12-29',
     '12/29/2026',
     '50%',
     '$5',
@@ -147,7 +146,8 @@ describe('writing delimited text', () => {
     const back = await read(await csv(book()));
     expect(rows(back).slice(1)).toEqual([
       [2, '=1+1', '-x', '+x'],
-      ['@x', '\tx', -5, '2026-12-29'],
+      // An ISO date is a date again.
+      ['@x', '\tx', -5, 46385],
     ]);
   });
 

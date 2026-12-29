@@ -77,8 +77,10 @@ describe('display', () => {
 
   it.each<[Cell['value'], string | undefined, string]>([
     [0.1 + 0.2, undefined, '0.3'],
-    [1 / 3, undefined, '0.333333333333333'],
-    [123456789012, undefined, '123456789012'],
+    // `General` takes at most 11 characters, as in Excel.
+    [1 / 3, undefined, '0.333333333'],
+    [123456789012, undefined, '1.23457E+11'],
+    [12345678901.23, undefined, '12345678901'],
     [1e21, undefined, '1E+21'],
     [-0, undefined, '0'],
     [null, undefined, ''],
@@ -101,7 +103,8 @@ describe('display', () => {
   it('falls back to the plain number on a format it cannot use', () => {
     expect(show(5, '[$-bogus')).toBeTypeOf('string');
     expect(show(5, '"open')).toBeTypeOf('string');
-    expect(show(-1, 'yyyy-mm-dd')).toBe('-1');
+    // As in Excel: a serial number is never shown where a date is meant.
+    expect(show(-1, 'yyyy-mm-dd')).toBe('########');
   });
 
   it('shows errors, and dates from 1904', () => {

@@ -9,15 +9,16 @@ import {
   pasteCells,
   read,
   setCell,
-  write,
+  write as writeInWorker,
   type Workbook,
   type WriteFormat,
 } from '.';
 import { odsOf, xlsxOf, zipOf } from './fixtures';
+import { readBook, writeBook as write } from './io';
 import { unzip } from './zip';
 
 const load = async (content: Uint8Array<ArrayBuffer> | Blob, name: string) =>
-  read(content instanceof Blob ? content : new Blob([content]), name);
+  readBook(await new Blob([content]).arrayBuffer(), name);
 
 const roundTrip = async (book: Workbook, format: WriteFormat) =>
   load(await write(book, format), `a.${format}`);
@@ -205,7 +206,7 @@ describe('files from elsewhere', () => {
             1,
             '<c r="A1"><v>2</v></c>' +
               cell('B1', 'CUBEVALUE(A1)', '42') +
-              cell('C1', 'B1*A1', '0') +
+              cell('C1', 'B1*A1', '84') +
               cell('D1', 'Rate*A1', '7') +
               cell('E1', '[Book2.xlsx]Sheet1!A1', '8') +
               cell('F1', 'WEBSERVICE("http://example.com")', 'cached', ' t="str"') +
@@ -217,16 +218,23 @@ describe('files from elsewhere', () => {
       workbook: '<definedNames><definedName name="Rate">Sheet1!$A$1</definedName></definedNames>',
     });
     let book = await load(source, 'a.xlsx');
-    const check = (book: Workbook) => {
+    const check = (book: Workbook, saved = false) => {
       expect(cellAt(book, 0, 1)).toEqual({
         value: 42,
         formula: 'CUBEVALUE(A1)',
         unsupported: true,
       });
-      expect(cellAt(book, 0, 3)).toMatchObject({ value: 7, formula: 'Rate*A1', unsupported: true });
-      expect(cellAt(book, 0, 4)).toMatchObject({ value: 8, unsupported: true });
+      // A name, another file and a table are not carried over: saved files hold the results.
+      const formula = saved ? undefined : expect.any(String);
+      for (const [col, value] of [
+        [3, 7],
+        [4, 8],
+        [6, 9],
+      ] as const) {
+        expect(cellAt(book, 0, col)!.value).toBe(value);
+        expect(cellAt(book, 0, col)!.formula).toEqual(formula);
+      }
       expect(cellAt(book, 0, 5)).toMatchObject({ value: 'cached', unsupported: true });
-      expect(cellAt(book, 0, 6)).toMatchObject({ value: 9, unsupported: true });
       expect(cellAt(book, 0, 7)).toMatchObject({ value: 2, unsupported: true });
       expect(cellAt(book, 0, 1)!.error).toBeUndefined();
     };
@@ -236,7 +244,7 @@ describe('files from elsewhere', () => {
     book = setCell(book, 0, 0, 0, '3');
     check(book);
     expect(cellAt(book, 0, 2)!.value).toBe(126);
-    for (const format of ['xlsx', 'ods'] as const) check(await roundTrip(book, format));
+    for (const format of ['xlsx', 'ods'] as const) check(await roundTrip(book, format), true);
   });
 
   it('saves a link to a lost workbook as its last value, which Excel can open', async () => {
@@ -482,18 +490,84 @@ describe('files that are refused', () => {
   });
 });
 
+/** A worker that starts, takes the job, and answers with whatever `reply` gives. */
+function stubWorker(reply?: () => unknown) {
+  const terminated = vi.fn();
+  class Stub {
+    onmessage?: (event: { data: unknown }) => void;
+    constructor() {
+      queueMicrotask(() => this.onmessage?.({ data: { lock: null } }));
+    }
+    postMessage() {
+      if (reply) queueMicrotask(() => this.onmessage?.({ data: reply() }));
+    }
+    terminate = terminated;
+  }
+  vi.stubGlobal('Worker', Stub);
+  return terminated;
+}
+
+describe('the worker', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it('is the only way: without one, reading and writing are refused', async () => {
+    await expect(read(new Blob(['a']), 'a.csv')).rejects.toEqual(code('unsupported'));
+    await expect(writeInWorker(emptyWorkbook(), 'csv')).rejects.toEqual(code('unsupported'));
+  });
+
+  it('gives its result and is ended', async () => {
+    const terminated = stubWorker(() => ({ result: emptyWorkbook() }));
+    await expect(read(new Blob(['a']), 'a.csv')).resolves.toEqual(emptyWorkbook());
+    expect(terminated).toHaveBeenCalledOnce();
+  });
+
+  it('is ended when a job takes too long', async () => {
+    vi.useFakeTimers();
+    const terminated = stubWorker();
+    const done = expect(read(new Blob(['a']), 'a.csv')).rejects.toMatchObject({
+      code: 'too-large',
+      message: 'This file took too long to open',
+    });
+    await vi.advanceTimersByTimeAsync(60_000);
+    await done;
+    expect(terminated).toHaveBeenCalledOnce();
+  });
+
+  it('is given up on when it never starts', async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal(
+      'Worker',
+      class {
+        terminate() {}
+      },
+    );
+    const done = expect(read(new Blob(['a']), 'a.csv')).rejects.toEqual(code('unsupported'));
+    await vi.advanceTimersByTimeAsync(10_000);
+    await done;
+  });
+});
+
 describe('aborting', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
   it('rejects at once when already aborted', async () => {
     await expect(read(new Blob(['a']), 'a.csv', AbortSignal.abort())).rejects.toMatchObject({
       name: 'AbortError',
     });
   });
 
-  it('rejects when aborted while reading', async () => {
+  it('rejects when aborted while reading, and ends the worker', async () => {
+    const terminated = stubWorker();
     const controller = new AbortController();
     const done = read(new Blob(['a']), 'a.csv', controller.signal);
     controller.abort();
     await expect(done).rejects.toMatchObject({ name: 'AbortError' });
+    expect(terminated).toHaveBeenCalledOnce();
   });
 });
 

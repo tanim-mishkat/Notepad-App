@@ -14,6 +14,12 @@ function guessUtf16(bytes: Uint8Array): string | undefined {
   if (high > 0.4 && low < 0.05) return 'utf-16be';
 }
 
+/** A NUL in what is not UTF-16: a picture or a program, not text. */
+export function isBinary(bytes: Uint8Array): boolean {
+  const bom = (bytes[0] === 0xff && bytes[1] === 0xfe) || (bytes[0] === 0xfe && bytes[1] === 0xff);
+  return !bom && bytes.subarray(0, 4096).includes(0) && !guessUtf16(bytes);
+}
+
 /**
  * Decodes a text file: UTF-16 by its BOM or its pattern, else UTF-8 (a few broken bytes
  * become U+FFFD), else Windows-1252.

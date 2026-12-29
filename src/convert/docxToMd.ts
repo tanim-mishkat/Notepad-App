@@ -2,6 +2,7 @@ import mammoth from 'mammoth';
 import { openArrayBuffer } from 'mammoth/lib/zipfile.js';
 import { markdownFromHtml } from './fromHtml';
 import type { Convert } from './registry';
+import { ConvertError } from './shared';
 
 // Reads back what `mdToDocx` writes. Lost on the way: a picture (its description stays), a
 // code block's language, the quote around a code block, the nesting of bulleted tasks, and a
@@ -160,8 +161,9 @@ function restore(html: string, next?: (id: string, level: string) => number): st
   return body.innerHTML;
 }
 
-const docxToMd: Convert = async (input) => {
-  const { arrayBuffer, next } = await prepare(await input.arrayBuffer());
+/** The document as HTML, its marks turned back. */
+async function htmlOf(buffer: ArrayBuffer): Promise<string> {
+  const { arrayBuffer, next } = await prepare(buffer);
   // The browser build reads `arrayBuffer`, the Node build (tests) reads `buffer`.
   const source = { arrayBuffer, buffer: arrayBuffer } as unknown as { arrayBuffer: ArrayBuffer };
   const result = await mammoth.convertToHtml(source, {
@@ -169,7 +171,18 @@ const docxToMd: Convert = async (input) => {
     // Pictures are dropped unread; the sanitizer keeps their alt text.
     convertImage: mammoth.images.imgElement(async () => ({ src: '' })),
   });
-  return markdownFromHtml(restore(result.value, next));
+  return restore(result.value, next);
+}
+
+const docxToMd: Convert = async (input) => {
+  const buffer = await input.arrayBuffer();
+  const html = await htmlOf(buffer).catch((cause: unknown) => {
+    throw new ConvertError(
+      'Could not read this Word document. It may be damaged or password-protected',
+      { cause },
+    );
+  });
+  return markdownFromHtml(html);
 };
 
 export default docxToMd;

@@ -1,19 +1,61 @@
-// SheetJS is one module, which cannot be split: the query makes a second one, tree-shaken to
-// the formatter, so that editing does not load the readers and writers (160 kB gzip).
-import { SSF } from 'xlsx/xlsx.mjs?format';
+import { dateParts as partsOf, formatNumberCode, formatTextCode, isDateCode } from './numfmt';
+import { SHIFT_1904, type DateParts } from './numfmt';
 import { stripPrefixes } from './refs';
 import type { Cell, CellValue, Workbook } from './types';
 
 const DAY = 86_400_000;
 /** Day 0 of the 1900 system, for dates after its invented 29 February 1900. */
 const EPOCH = Date.UTC(1899, 11, 30);
-/** Days between the 1900 and 1904 systems. */
-const SHIFT_1904 = 1462;
 
-/** A number as `General` shows it, with the 15 digits a spreadsheet keeps. */
+/** A number with the 15 digits a spreadsheet keeps, as it is edited. */
 export function generalNumber(n: number): string {
-  const short = String(Number(n.toPrecision(15)));
+  const rounded = Number(n.toPrecision(15));
+  const short = Math.abs(rounded) >= 1e15 ? rounded.toExponential() : String(rounded);
   return short.includes('e') ? short.replace(/e([+-])(\d)$/, 'E$10$2').replace('e', 'E') : short;
+}
+
+const trimmed = (digits: string) => (digits.includes('.') ? digits.replace(/\.?0+$/, '') : digits);
+
+/** A number as `General` shows it: in at most 11 characters, the sign aside. */
+export function shownNumber(n: number): string {
+  const whole = generalNumber(n);
+  if (!whole.includes('E') && whole.replace('-', '').length <= 11) return whole;
+  const size = Math.abs(n);
+  if (size >= 1e-4 && size < 1e11) {
+    return trimmed(n.toFixed(Math.max(10 - String(Math.trunc(size)).length, 0)));
+  }
+  const [mantissa, exponent] = n.toExponential(5).split('e') as [string, string];
+  return `${trimmed(mantissa)}E${exponent[0]}${exponent.slice(1).padStart(2, '0')}`;
+}
+
+/** `General` inside `TEXT`: as shown, but a small number is not given an exponent to fit. */
+export function textGeneral(n: number): string {
+  const plain = plainNumber(Number(n.toPrecision(15)));
+  return plain.replace('-', '').length <= 11 ? plain : shownNumber(n);
+}
+
+/** `n` without an exponent, every digit that reading it back needs. */
+export function plainNumber(n: number): string {
+  const short = String(n);
+  const at = short.indexOf('e');
+  if (at < 0) return short;
+  const sign = n < 0 ? '-' : '';
+  const digits = short.slice(sign.length, at).replace('.', '');
+  const point = 1 + Number(short.slice(at + 1));
+  return point <= 0
+    ? `${sign}0.${'0'.repeat(-point)}${digits}`
+    : `${sign}${digits}${'0'.repeat(point - digits.length)}`;
+}
+
+/** A number as a formula turns it into text: plain while that stays within 20 characters. */
+export function numberText(n: number): string {
+  const short = Number(n.toPrecision(15));
+  const plain = plainNumber(short);
+  if (plain.length - (short < 0 ? 1 : 0) <= 20) return plain;
+  return short
+    .toExponential()
+    .replace(/e([+-])(\d)$/, 'E$10$2')
+    .replace('e', 'E');
 }
 
 /** The serial number of a date; months and days out of range carry over. */
@@ -25,35 +67,15 @@ export function serialOf(year: number, month: number, day: number, date1904 = fa
   return serial < 61 ? serial - 1 : serial;
 }
 
-export interface DateParts {
-  y: number;
-  m: number;
-  d: number;
-  H: number;
-  M: number;
-  S: number;
-}
+export const dateParts = (serial: number, date1904 = false): DateParts | undefined =>
+  partsOf(serial, date1904);
 
-export function dateParts(serial: number, date1904 = false): DateParts | undefined {
-  if (serial < 0) return;
-  return SSF.parse_date_code(serial, { date1904 }) ?? undefined;
-}
-
-export const isDateFormat = (format: string | undefined) => !!format && !!SSF.is_date(format);
+export const isDateFormat = (format: string | undefined) => !!format && isDateCode(format);
 
 /** Undefined for a format that cannot show the number. */
 export function formatNumber(format: string, n: number, date1904 = false): string | undefined {
-  if (!format || /^general$/i.test(format)) return generalNumber(n);
-  // Spreadsheets round 1.005 up, as written, though its binary value lies just below.
-  const nudge = /[0#?]/.test(format) && !/general|@/i.test(format) && !isDateFormat(format);
-  try {
-    const text: string = SSF.format(format, nudge ? n * (1 + Number.EPSILON * 2) : n, {
-      date1904,
-    });
-    return text === '' && isDateFormat(format) ? undefined : text;
-  } catch {
-    return;
-  }
+  if (!format || /^general$/i.test(format)) return shownNumber(n);
+  return formatNumberCode(format, n, date1904, shownNumber);
 }
 
 /** The text the grid shows. */
@@ -62,16 +84,16 @@ export function display(cell: Cell | undefined, book: Workbook): string {
   if (cell.error) return cell.error;
   const { value, format } = cell;
   if (value === null) return '';
-  if (typeof value === 'boolean') return value ? 'TRUE' : 'FALSE';
+  if (typeof value === 'boolean') {
+    const word = value ? 'TRUE' : 'FALSE';
+    return format ? formatTextCode(format, word) : word;
+  }
   if (typeof value === 'number') {
-    return formatNumber(format ?? '', value, book.date1904) ?? generalNumber(value);
+    const shown = formatNumber(format ?? '', value, book.date1904);
+    // A date that cannot be shown fills the cell, as in other spreadsheets.
+    return shown ?? (isDateFormat(format) ? '########' : shownNumber(value));
   }
-  if (!format?.includes('@')) return value;
-  try {
-    return SSF.format(format, value);
-  } catch {
-    return value;
-  }
+  return format ? formatTextCode(format, value) : value;
 }
 
 const ISO = /^(\d{4})-(\d\d)-(\d\d)(?:[ T](\d\d?):(\d\d)(?::(\d\d))?)?$/;
@@ -91,7 +113,7 @@ function dayPart(hours: string, minutes: string, seconds = '0'): number | undefi
 }
 
 /** ISO dates and times only: other ways of writing them depend on where the reader is. */
-function parseDate(text: string, date1904: boolean): Parsed | undefined {
+export function parseDate(text: string, date1904 = false): Parsed | undefined {
   const iso = ISO.exec(text);
   if (iso) {
     const [, year, month, day, hours, minutes, seconds] = iso;
@@ -131,10 +153,68 @@ function parseAmount(text: string): (Parsed & { digits: string }) | undefined {
   return { value, format, digits: digits! };
 }
 
-/** The number a text stands for in arithmetic, if any. */
-export function parseNumber(text: string): number | undefined {
-  const trimmed = text.trim();
-  return (parseAmount(trimmed) ?? parseDate(trimmed, false))?.value;
+/** A text that is a number or a date only for readers in some places. */
+export const LOCALE = Symbol('locale');
+
+const AMOUNT = /^([+-] ?)?(%)?(\$)?([+-])?(\d+(?:,\d{3,})*(?:\.\d*)?|\.\d+)([eE][+-]?\d+)? ?(%)?$/;
+const DATED = /^(\d{4})([-/])(\d\d?)\2(\d\d?)(?:[ T](.+))?$/;
+const CLOCK = /^(\d{1,4}):(?:(\d{1,4})(?::(\d{1,4}(?:\.\d*)?))?)? ?([AaPp][Mm]?)?$/;
+
+/** `25:00` is a day and an hour; only one of the parts may run over. */
+function clockValue(text: string): number | undefined {
+  const match = CLOCK.exec(text);
+  if (!match) return;
+  const [, hours, minutes = '0', seconds = '0', half] = match;
+  let h = Number(hours);
+  const [m, s] = [Number(minutes), Number(seconds)];
+  if (half) {
+    if (h > 12) return;
+    h = (h % 12) + (half[0]!.toLowerCase() === 'p' ? 12 : 0);
+  }
+  if (Number(h > 23) + Number(m > 59) + Number(s >= 60) > 1) return;
+  return (h * 3600 + m * 60 + s) / 86400;
+}
+
+function amountValue(text: string): number | undefined {
+  const bracketed = text.startsWith('(') && text.endsWith(')');
+  const match = AMOUNT.exec(bracketed ? text.slice(1, -1) : text);
+  if (!match) return;
+  const [, first, before, , second, digits, exponent = '', after] = match;
+  if ((first && second) || (before && after) || (bracketed && (first || second))) return;
+  const number = Number(`${digits!.replaceAll(',', '')}${exponent}`);
+  // Too large, or too small to be told from zero.
+  if (!Number.isFinite(number) || (number === 0 && /[1-9]/.test(digits!))) return;
+  const negative = bracketed || (first ?? second)?.startsWith('-');
+  return (negative ? -number : number) / (before || after ? 100 : 1);
+}
+
+const MONTH_WORD =
+  /\b(jan(uary)?|feb(ruary)?|mar(ch)?|apr(il)?|may|june?|july?|aug(ust)?|sep(t(ember)?)?|oct(ober)?|nov(ember)?|dec(ember)?|[ap]m)\b/gi;
+
+/**
+ * What a text stands for in a formula: a number that means the same everywhere (ISO dates
+ * among them), `LOCALE` for one that depends on where the reader is, or nothing.
+ */
+export function textValue(text: string, date1904 = false): number | typeof LOCALE | undefined {
+  const trimmed = text.replace(/^ +| +$/g, '');
+  const dated = DATED.exec(trimmed);
+  if (dated) {
+    const [, year, , month, day, time] = dated;
+    const [y, m, d] = [Number(year), Number(month), Number(day)];
+    const serial = serialOf(y, m, d, date1904);
+    const back = dateParts(serial, date1904);
+    // 29 February 1900, which never was, is a date here.
+    const leap = !date1904 && y === 1900 && m === 2 && d === 29;
+    const real = leap || (back && back.y === y && back.m === m && back.d === d);
+    const part = time === undefined ? 0 : clockValue(time);
+    if (y < 1900 || !real || part === undefined) return;
+    return (leap ? 60 : serial) + part;
+  }
+  const value = clockValue(trimmed) ?? amountValue(trimmed);
+  if (value !== undefined) return value;
+  if (!/\p{Nd}/u.test(trimmed)) return;
+  const rest = trimmed.replace(MONTH_WORD, '');
+  return /^[\p{Nd}\p{Sc} .,'/\-:()+%]*$/u.test(rest) ? LOCALE : undefined;
 }
 
 export type Input =
